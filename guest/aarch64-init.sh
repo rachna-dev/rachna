@@ -578,6 +578,24 @@ else
   echo "RACHNA-DEMO: not included (build with RACHNA_DEMO=1 for it)"
 fi
 
+# READY, and printed UNCONDITIONALLY — which it was not.
+#
+# `start` waits for this marker on the console (`02` §6.3: a VM reports
+# Running with a guest that has produced nothing, so the console is the
+# only honest evidence). The marker used to be `RACHNA-SERVICES-UP`, which
+# the shipped demo prints — so once the demo became opt-in, a project
+# without it booted correctly and `start` waited 180 s and reported
+#
+#   rachna: the guest did not finish starting within 180s
+#
+# on a guest whose own console showed the packages working. The readiness
+# of the GUEST cannot depend on whether a bundled demo was included.
+#
+# Printed here, after the packages are on PATH, the variables are
+# exported, the state volume is mounted and the entrypoint has been
+# started — which is what "ready" means for a project.
+echo "RACHNA-READY"
+
 # NO SHUTDOWN TRAP, deliberately — and this is worth stating because the
 # obvious thing does not work. `trap shutdown TERM` was tried: a busybox
 # `sh` acting as init does not act on VZ's ACPI power event, because a

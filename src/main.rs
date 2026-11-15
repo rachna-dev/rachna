@@ -245,8 +245,48 @@ mod commands {
     /// `enforcement::Outcome::Inconclusive`.
     fn detect_tap() -> tap::Capability {
         if cfg!(target_os = "macos") {
-            // `02` §7 measured VZ networking needing no privileges at all.
-            return tap::Capability::Present;
+            // NOT `Present`, which is what this returned and which was a
+            // silent lie.
+            //
+            // The old comment — "`02` §7 measured VZ networking needing no
+            // privileges at all" — is TRUE and the inference from it was
+            // wrong. Nobody then wrote the code. Verified three ways:
+            //
+            //   network features in Cargo.toml:                 0
+            //   'network' anywhere in src/backend/macos_vm.rs:   0
+            //
+            // so there is no `VZNATNetworkDeviceAttachment`, no
+            // `VZVirtioNetworkDeviceConfiguration`, and the objc2 features
+            // that would provide the bindings are not even enabled.
+            //
+            // `Present` means "the host could create a network device" and
+            // was being read as "the guest has one". The consequence,
+            // measured on a real boot: a project with
+            // `tier = "allowlist"` and three allowed hosts STARTED, the
+            // gate printed the grants, the user approved them, and the
+            // guest had no interface at all —
+            //
+            //   error: failed to resolve address for github.com
+            //
+            // which looks like DNS and is an absent device.
+            //
+            // `01` §2.6 is explicit that this is the thing not to do: *"when
+            // a backend cannot enforce a requested policy, Rachna rejects
+            // the config or makes the user explicitly choose a weaker one.
+            // Never silently downgrades."* That rule was already honoured on
+            // Linux — `rachna-netd is not built yet` refuses — and bypassed
+            // here by a hardcoded `Present`.
+            //
+            // `Unknown` is the right variant rather than a new one:
+            // `tap.rs` treats it as a refusal, the same direction as
+            // `enforcement::Outcome::Inconclusive`, and the reason is
+            // carried in the message.
+            return tap::Capability::Unknown {
+                why: "Virtualization.framework networking is not wired up \
+                      yet, so no packet can leave the guest (01 §6.1). \
+                      `tier = \"none\"` works today"
+                    .to_owned(),
+            };
         }
         tap::Capability::Unknown {
             why: "rachna-netd is not built yet (15 §7 item 8)".to_owned(),
@@ -1216,12 +1256,20 @@ mod commands {
         ExitCode::from(UNIMPLEMENTED)
     }
 
-    /// What the guest prints when its services are up.
+    /// What the guest prints when it is ready.
     ///
     /// Matched against the console rather than inferred from the VM's
-    /// state, per `02` §6.3.
+    /// state, per `02` §6.3: a VM reports Running with a guest that has
+    /// produced nothing, so the console is the only honest evidence.
+    ///
+    /// `RACHNA-READY`, not `RACHNA-SERVICES-UP`. The latter is printed by
+    /// the SHIPPED DEMO, so once the demo became opt-in a project without
+    /// it booted correctly and `start` waited the full 180 s before
+    /// reporting a failure — on a guest whose own console showed its
+    /// packages working. Readiness cannot depend on whether a bundled demo
+    /// was included.
     #[cfg(target_os = "macos")]
-    const GUEST_READY_MARKER: &str = "RACHNA-SERVICES-UP";
+    const GUEST_READY_MARKER: &str = "RACHNA-READY";
 
     /// How long to wait for that marker.
     ///
