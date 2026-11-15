@@ -215,9 +215,98 @@
   # A second way in would bypass the agent and therefore the audit trail.
   services.openssh.enable = lib.mkForce false;
 
-  # The guest must not fetch its own packages: that would escape both the
-  # reproducibility contract and the network policy (`19` §3).
+  # SUBSTITUTERS FOLLOW THE POLICY, rather than being forced empty.
+  #
+  # This was `lib.mkForce [ ]`, justified as *"a guest that can fetch its
+  # own packages would escape both the reproducibility contract and the
+  # network policy (`19` §3)"*. The second half is wrong, and this file
+  # says so itself a few hundred lines down:
+  #
+  #   networking.firewall.enable = false; # the host enforces, not the guest
+  #
+  # The host enforces. A guest reaching `cache.nixos.org` when
+  # `network.allow` does not list it is BLOCKED BY THE HOST — the policy
+  # working, not being escaped. And when the user does allow it, the fetch
+  # is a permission they wrote down.
+  #
+  # The first half is weaker than written too: `devenv.lock` and
+  # `flake.lock` pin inputs by hash, so the same lockfile gives the same
+  # closure whichever side fetched it.
+  #
+  # What this unlocks is the whole devenv story with NO Rachna integration:
+  # `environment.packages = [ "devenv" ]` puts the binary here, the
+  # workspace mount already carries the project's `devenv.nix`, and
+  # `devenv shell` just works — because devenv is a package and
+  # `devenv.nix` is a file, not a thing Rachna has to know about. `26` §6b
+  # measured the alternative: devenv present and failing at
+  # `github.com` DNS, which is a tool installed and unusable.
+  #
+  # The default stays EMPTY. A project that grants no cache gets exactly
+  # the old behaviour, so this widens nothing by itself — the kernel
+  # parameter is the only way in, and the host writes it from the policy.
   nix.settings.substituters = lib.mkForce [ ];
+  systemd.services.rachna-substituters = {
+    description = "Apply the substituters the host's policy allows";
+    wantedBy = [ "multi-user.target" ];
+    before = [ "multi-user.target" ];
+    unitConfig.DefaultDependencies = false;
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      StandardOutput = "journal+console";
+    };
+    # WRITES THE INCLUDED FILE; the include LINE is added at build time by
+    # `nix.extraOptions` below.
+    #
+    # A first version wrote `/etc/nix/nix.conf.d/rachna.conf` and assumed
+    # nix reads that directory. It does not — verified empirically:
+    #
+    #   with `include nix.conf.d/t.conf`  -> https://cache.nixos.org/ https://example.invalid
+    #   without it                        -> https://cache.nixos.org/
+    #
+    # and `man nix.conf` says so: *"Other files can be included with a
+    # line like include <path>"*. There is no conf.d convention. So the
+    # include is baked into the store's `nix.conf` and this unit only
+    # fills in the file it points at — which also means the path is
+    # declared in one place rather than agreed between two.
+    #
+    # `!include` so a guest with no policy-allowed cache is not an error:
+    # the file simply does not exist.
+    script = ''
+      allowed=$(sed -n 's/.*rachna\.substituters=\([^ ]*\).*/\1/p' /proc/cmdline)
+      if [ -z "$allowed" ]; then
+        echo "RACHNA-SUBSTITUTERS: none allowed by policy"
+        exit 0
+      fi
+      # Commas on the cmdline — a space would end the parameter — and
+      # spaces in nix.conf, which is what nix expects.
+      urls=$(printf '%s' "$allowed" | tr ',' ' ')
+      mkdir -p /run/rachna
+      printf 'extra-substituters = %s\n' "$urls" > /run/rachna/nix.conf
+      # The public keys for the caches the host may name. Without these nix
+      # refuses a signed path from a substituter it does not trust, which
+      # fails as "no such file" rather than as a trust error.
+      printf 'extra-trusted-public-keys = %s %s %s\n' \
+        'cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=' \
+        'devenv.cachix.org-1:w1cLUi8dv3hnoSPGAuibQv+f9TZLr6cv/Hm9XgU50cw=' \
+        'nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=' \
+        >> /run/rachna/nix.conf
+      echo "RACHNA-SUBSTITUTERS: $urls"
+    '';
+  };
+  # THE INCLUDE LINE, baked in, pointing at a file the unit above writes.
+  #
+  # `!include` — with the bang — so a missing file is NOT an error. A
+  # project that grants no binary cache never has
+  # `/run/rachna/nix.conf`, and plain `include` would make every nix
+  # command in that guest fail on a file that is correctly absent.
+  #
+  # `/run` because it is a tmpfs: the policy that produced it is per-boot,
+  # so a stale file from a previous boot's policy must not survive into
+  # one where the user has revoked the grant.
+  nix.extraOptions = ''
+    !include /run/rachna/nix.conf
+  '';
   nix.settings.sandbox = true;
 
   # ---- trimmed for boot time (05 §5) -------------------------------------

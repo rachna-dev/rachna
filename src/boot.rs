@@ -297,7 +297,11 @@ pub fn launch_for(
         // The mount map rides on the command line: see
         // `mount_parameters` for why that is the only channel available
         // before the guest has mounted anything.
-        cmdline: format!("console=hvc0 root=/dev/vda rw{}", mount_parameters(&shares)),
+        cmdline: format!(
+            "console=hvc0 root=/dev/vda rw{}{}",
+            mount_parameters(&shares),
+            substituter_parameters(policy)
+        ),
         memory_mib: policy.resources.memory_mib,
         cpus: policy.resources.cpus,
         // ORDER IS THE INTERFACE: the guest sees these as /dev/vda and
@@ -372,6 +376,73 @@ fn mount_parameters(shares: &[Share]) -> String {
             Some(format!(" rachna.mount={}:{path}", share.tag))
         })
         .collect()
+}
+
+/// The substituters a guest may use, from the policy, as a kernel parameter.
+///
+/// # Why the guest fetching is a PERMISSION rather than a prohibition
+///
+/// `guest.nix` forced `nix.settings.substituters = []` with the reasoning
+/// that a fetching guest *"would escape both the reproducibility contract
+/// and the network policy"*. The second half is measurably wrong, from the
+/// same file:
+///
+/// ```text
+/// networking.firewall.enable = false; # the host enforces, not the guest
+/// ```
+///
+/// The host enforces. A guest reaching `cache.nixos.org` when
+/// `network.allow` does not include it is **blocked by the host** — that is
+/// the policy working, not being escaped. And if the user DID allow it, the
+/// fetch is a permission they declared, which is what a policy file is for.
+///
+/// The first half is weaker than written too: `devenv.lock` and `flake.lock`
+/// pin inputs by hash, so two people with the same lockfile get the same
+/// closure whichever side fetched it.
+///
+/// What survives is narrower and real — a fetch the guest performs is one
+/// the host's audit trail did not see (`21` §2.1a). That is a reason to
+/// RECORD it, not to prevent the user from asking for it.
+///
+/// So this emits `rachna.substituters=<url>,<url>` for every allowed
+/// endpoint that is a known binary cache, and nothing when the policy
+/// allows none. A guest with no parameter keeps the old behaviour exactly.
+#[must_use]
+pub fn substituter_parameters(policy: &Policy) -> String {
+    // KNOWN CACHES ONLY, not every allowed host. `network.allow` is about
+    // what the project's code may reach — `registry.npmjs.org` is a
+    // legitimate grant that has nothing to do with Nix — and turning each
+    // one into a substituter would hand nix a list of hosts to ask for
+    // store paths, which is both useless and a wider claim than the user
+    // made.
+    //
+    // A short allowlist rather than a pattern: a substituter is trusted to
+    // serve store paths, so "it matched a regex" is not a good enough
+    // reason to trust one.
+    const CACHES: &[(&str, &str)] = &[
+        ("cache.nixos.org", "https://cache.nixos.org"),
+        ("devenv.cachix.org", "https://devenv.cachix.org"),
+        (
+            "nix-community.cachix.org",
+            "https://nix-community.cachix.org",
+        ),
+    ];
+
+    let mut urls: Vec<&str> = Vec::new();
+    for grant in &policy.grants {
+        if let crate::grant::Grant::Network { endpoint } = grant {
+            if let Some((_, url)) = CACHES.iter().find(|(host, _)| *host == endpoint.host()) {
+                if !urls.contains(url) {
+                    urls.push(url);
+                }
+            }
+        }
+    }
+    if urls.is_empty() {
+        String::new()
+    } else {
+        format!(" rachna.substituters={}", urls.join(","))
+    }
 }
 
 /// Every directory the guest can see.
@@ -515,6 +586,96 @@ mod tests {
     use crate::decide::Capabilities;
     use crate::policy::{Profile, Tier};
     use crate::resources::Resources;
+
+    /// A policy granting these hosts on 443.
+    fn policy_allowing(hosts: &[&str]) -> Policy {
+        let mut policy = policy();
+        policy.grants = hosts
+            .iter()
+            .map(|host| crate::grant::Grant::Network {
+                endpoint: crate::grant::Endpoint::new(*host, 443).expect("a valid endpoint"),
+            })
+            .collect();
+        policy
+    }
+
+    #[test]
+    fn a_policy_granting_no_cache_allows_no_substituters() {
+        // THE DEFAULT, and it must be unchanged: a project that grants no
+        // binary cache gets exactly the old forced-empty behaviour, so
+        // this mechanism widens nothing by itself.
+        assert_eq!(substituter_parameters(&policy()), "");
+        assert_eq!(
+            substituter_parameters(&policy_allowing(&["registry.npmjs.org"])),
+            "",
+            "an ordinary grant is not a substituter"
+        );
+    }
+
+    #[test]
+    fn granting_a_cache_lets_the_guest_use_it() {
+        // `environment.packages = [ "devenv" ]` plus a cache grant is the
+        // whole devenv story, with no Rachna integration: the workspace
+        // mount already carries `devenv.nix`, and `26` §6b measured the
+        // alternative — devenv installed and failing at `github.com` DNS.
+        //
+        // The host emits this; the guest's `rachna-substituters` unit
+        // reads it off `/proc/cmdline`. A kernel parameter because it is
+        // the only channel that reaches a guest before anything is
+        // mounted.
+        let rendered = substituter_parameters(&policy_allowing(&["cache.nixos.org"]));
+        assert_eq!(rendered, " rachna.substituters=https://cache.nixos.org");
+    }
+
+    #[test]
+    fn only_known_caches_become_substituters() {
+        // `network.allow` is about what a project's CODE may reach, and
+        // `registry.npmjs.org` is a legitimate grant with nothing to do
+        // with Nix. Turning every allowed host into a substituter would
+        // hand nix a list of hosts to ask for store paths — useless, and a
+        // wider claim than the user made.
+        //
+        // A substituter is trusted to SERVE STORE PATHS, so "it matched a
+        // pattern" is not a good enough reason to trust one.
+        let rendered = substituter_parameters(&policy_allowing(&[
+            "registry.npmjs.org",
+            "cache.nixos.org",
+            "evil.example.com",
+            "devenv.cachix.org",
+        ]));
+        assert!(rendered.contains("cache.nixos.org"), "{rendered}");
+        assert!(rendered.contains("devenv.cachix.org"), "{rendered}");
+        assert!(!rendered.contains("npmjs"), "{rendered}");
+        assert!(!rendered.contains("evil"), "{rendered}");
+    }
+
+    #[test]
+    fn the_parameter_has_no_space_in_it() {
+        // A space would END the kernel parameter, so the second URL would
+        // become a separate boot argument the kernel does not understand —
+        // and the guest would silently get one substituter instead of two.
+        // Commas on the wire; the guest converts them.
+        let rendered =
+            substituter_parameters(&policy_allowing(&["cache.nixos.org", "devenv.cachix.org"]));
+        let value = rendered
+            .trim()
+            .strip_prefix("rachna.substituters=")
+            .expect("the parameter is named");
+        assert!(!value.contains(' '), "{rendered}");
+        assert_eq!(value.split(',').count(), 2, "{rendered}");
+    }
+
+    #[test]
+    fn a_cache_granted_twice_appears_once() {
+        // Two grants for one host — different ports, say — must not make
+        // nix try the same substituter twice.
+        let mut policy = policy_allowing(&["cache.nixos.org"]);
+        policy.grants.push(crate::grant::Grant::Network {
+            endpoint: crate::grant::Endpoint::new("cache.nixos.org", 80).expect("valid"),
+        });
+        let rendered = substituter_parameters(&policy);
+        assert_eq!(rendered.matches("cache.nixos.org").count(), 1, "{rendered}");
+    }
 
     fn policy() -> Policy {
         Policy {
