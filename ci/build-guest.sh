@@ -71,11 +71,31 @@ NODE_PIN="nixpkgs/nixos-25.05"
 # Each is fetched for the GUEST's system and symlinked into `/opt/packages`,
 # with its `bin` added to the guest's PATH.
 #
-# The default is the demo set, so an unparameterised build still produces
-# the image `guest/aarch64-init.sh` expects. A caller passing an empty
-# string gets a guest with no project packages, which is valid — `19` §4.5's
-# property is that an empty `rachna.nix` works.
-RACHNA_PACKAGES="${RACHNA_PACKAGES-${3-nodejs_22 postgresql_16}}"
+# EMPTY BY DEFAULT. There is no default package set, and that is the point.
+#
+# This used to default to `nodejs_22 postgresql_16` so an unparameterised
+# build produced the image the demo init expected. The consequence was that
+# EVERY project shipped Node and Postgres whether or not it asked: a project
+# declaring `jq` and `ripgrep` booted with a Postgres server and a Node
+# todos app running beside it, which is someone else's dependencies in your
+# environment.
+#
+# `19` §4.5's property is that an empty `rachna.nix` is valid, and `00` §1's
+# promise is an isolated computer that YOUR config describes. Both mean the
+# default is nothing.
+#
+# The demo still exists and is now opt-in: `RACHNA_DEMO=1` adds the packages
+# it needs and runs it.
+RACHNA_PACKAGES="${RACHNA_PACKAGES-${3-}}"
+
+# The shipped demo — a Node todos app on Postgres — which `16` §1 measured
+# the lifecycle against. Worth keeping, because "a real service stack
+# survives suspend and restore" is a claim that needs something real to
+# demonstrate it. Worth keeping OPTIONAL, because it is a demo.
+RACHNA_DEMO="${RACHNA_DEMO:-}"
+if [ -n "$RACHNA_DEMO" ]; then
+  RACHNA_PACKAGES="$RACHNA_PACKAGES nodejs_22 postgresql_16"
+fi
 
 # THE PROJECT'S CLOSURE, already built on the host.
 #
@@ -390,7 +410,10 @@ echo rachna > "$ROOT/etc/hostname"
 # real guest (`guest/guest.nix` via `guest#vz-image`) has no such
 # constraint: it declares services properly and ships `devenv`, which is
 # why it is what should eventually replace this.
-for required in POSTGRES NODE; do
+# Only when the DEMO is asked for. The guard exists because the demo init
+# needs both binaries by name; a project that wants neither must not be
+# refused for not having them.
+for required in ${RACHNA_DEMO:+POSTGRES NODE}; do
   eval "value=\$$required"
   if [ -z "$value" ]; then
     cat >&2 <<MSG
@@ -426,6 +449,13 @@ done
 # No quoting, no delimiter, and `rachna.nix` can contain any command a
 # shell accepts.
 printf '%s\n' "$RACHNA_ENTRYPOINT" > "$ROOT/etc/rachna-entrypoint"
+
+# THE DEMO MARKER, which the init tests for. A file rather than a
+# substitution, for the same reason the entrypoint is: the init should not
+# have to be rewritten to change what it runs.
+if [ -n "$RACHNA_DEMO" ]; then
+  : > "$ROOT/etc/rachna-demo"
+fi
 
 sed -e "s|@POSTGRES@|$POSTGRES|g" -e "s|@NODE@|$NODE|g" -e "s|@E2FS@|$GUEST_E2FS|g" \
   -e "s|@CLOSURE@|$RACHNA_CLOSURE|g" \
