@@ -1,6 +1,36 @@
 #!/bin/sh
 # The guest's init. Real services: Postgres, then a Node app on top.
-export PATH=/bin:/sbin
+# THE PROJECT'S PACKAGES ON PATH, ahead of the base toolchain.
+#
+# `@CLOSURE@` is the store path `rachna build` produced from
+# `environment.packages` — one `buildEnv` with a merged `bin/`. Substituted
+# at image-build time, because the guest has no way to learn it otherwise:
+# `19` §3 forbids the guest fetching anything, so the host decides what is
+# in here and tells the guest by putting it in the image.
+#
+# FIRST on PATH, so a project declaring `nodejs_22` gets that node rather
+# than whatever the base image happens to ship. The base toolchain stays
+# behind it as a fallback, which is what makes an empty `environment.packages`
+# still give you a usable shell.
+#
+# BUILT CONDITIONALLY, because an empty `@CLOSURE@` would leave
+# `PATH=/bin:/bin:/sbin` — and worse, a bare `@CLOSURE@` with no project
+# makes the first element empty, which POSIX reads as THE CURRENT
+# DIRECTORY. A guest whose PATH starts with `.` runs whatever happens to
+# be in the directory it was invoked from, in a tool whose whole point is
+# controlling what the guest can reach.
+PATH=/bin:/sbin
+# `/opt/packages/bin`, which the image build merged from however many
+# packages were declared. A fixed path rather than a substituted store
+# path, because there is no longer ONE store path to substitute — a Mac
+# cannot build a Linux `buildEnv`, so the host fetches each package and the
+# image build links them together.
+closure="/opt/packages"
+# The literal is checked too: a build that did not substitute leaves the
+# placeholder, and `/@CLOSURE@/bin` would silently be a missing directory
+# rather than an error.
+[ -d "$closure/bin" ] && PATH="$closure/bin:$PATH"
+export PATH
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev 2>/dev/null
@@ -344,6 +374,49 @@ done
 if @POSTGRES@/bin/pg_isready -h /data/run -q 2>/dev/null; then
   echo "RACHNA-PG-READY"
 fi
+
+# THE PROJECT'S ENTRYPOINT, in the workspace, with its own packages.
+#
+# `rachna.nix` can declare `entrypoints = { dev = "npm run dev"; }`, and
+# until now nothing read them: `ExecSpec` parsed and validated them and
+# they were discarded. This is the step that makes a project RUN rather
+# than merely be isolated.
+#
+# `/workspace` and not `/opt/rachna`, which is the opposite of the demo
+# app below and deliberately so: the demo ships in the image, while a
+# project's entrypoint operates on the user's own files over virtiofs.
+#
+# Output goes to the console because that is what the host can read
+# (`02` §6.3), and a log nobody reads is not a log — a lesson this file
+# already paid for once with `/data/todos.log`.
+# READ FROM A FILE, not substituted into this script.
+#
+# An entrypoint is an arbitrary shell command and `sed` substitution broke
+# on the first realistic one: `echo HELLO; jq --version | head -1` ended
+# with `bad flag in substitute command: 'h'`, because the `|` closed
+# sed's own delimiter. A file has no quoting problem at all, so
+# `rachna.nix` can hold any command a shell accepts.
+entrypoint=""
+[ -f /etc/rachna-entrypoint ] && entrypoint=$(cat /etc/rachna-entrypoint)
+case "$entrypoint" in
+  "")
+    echo "RACHNA-ENTRYPOINT: none declared"
+    ;;
+  *)
+    echo "RACHNA-ENTRYPOINT: $entrypoint"
+    if cd /workspace 2>/dev/null; then
+      # BACKGROUNDED, because an entrypoint is usually a server that does
+      # not return. The init must keep going — it still has to report the
+      # tick loop and stay alive to hold the guest (`02` §6).
+      sh -c "$entrypoint" 2>&1 | while IFS= read -r line; do
+        echo "RACHNA-APP: $line"
+      done &
+      echo "RACHNA-ENTRYPOINT-STARTED"
+    else
+      echo "RACHNA-ENTRYPOINT-FAILED: no /workspace to run it in"
+    fi
+    ;;
+esac
 
 # The todos app.
 # `|| exit` because running the app from the wrong directory would

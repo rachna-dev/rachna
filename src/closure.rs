@@ -70,11 +70,37 @@ impl BuildPlan {
     /// caller should use the shared base image instead, and asking for a
     /// build would produce an image identical to it.
     pub fn for_spec(exec: &ExecSpec, nixpkgs: &Path) -> Result<Self, PlanError> {
+        Self::for_system(exec, nixpkgs, guest_system())
+    }
+
+    /// The plan for a spec, built for an explicit Nix `system`.
+    ///
+    /// # Why the system has to be named
+    ///
+    /// `import <nixpkgs> {}` builds for the HOST, and the guest is Linux.
+    /// Measured end to end — a project declaring `jq` and `ripgrep` booted,
+    /// ran its entrypoint, and then:
+    ///
+    /// ```text
+    /// RACHNA-APP: …/bin/jq: line 1: syntax error: unexpected "("
+    /// ```
+    ///
+    /// because busybox was trying to interpret a `Mach-O 64-bit arm64
+    /// executable` as a shell script. The closure was real, the image was
+    /// real, and every binary in it was for macOS.
+    ///
+    /// `ci/build-guest.sh` had this right from the start (`NIX_SYSTEM=
+    /// "$ARCH-linux"`); the closure builder did not.
+    ///
+    /// # Errors
+    ///
+    /// [`PlanError::Bare`] when the spec declares nothing to build.
+    pub fn for_system(exec: &ExecSpec, nixpkgs: &Path, system: &str) -> Result<Self, PlanError> {
         if exec.is_bare() {
             return Err(PlanError::Bare);
         }
 
-        let expression = Self::render(exec, nixpkgs);
+        let expression = Self::render(exec, nixpkgs, system);
         let mut pin = OsString::from("nixpkgs=");
         pin.push(nixpkgs);
 
@@ -161,7 +187,7 @@ impl BuildPlan {
     /// `-man`/`-doc` output problem that `ci/build-guest.sh` hit (where
     /// `nix build postgresql_16` prints the man path first) is avoided
     /// because `buildEnv` selects the default outputs itself.
-    fn render(exec: &ExecSpec, nixpkgs: &Path) -> String {
+    fn render(exec: &ExecSpec, nixpkgs: &Path, system: &str) -> String {
         // Sorted and deduplicated, matching `closure_key`: two configs
         // differing only in declaration order must produce one closure, or
         // the cache key and the built artefact would disagree about
@@ -187,16 +213,35 @@ impl BuildPlan {
         // supplies exactly one entry and `cleared_env` removes `NIX_PATH`,
         // so the angle brackets resolve to our pin and nothing else.
         //
+        // A LIST OF PATHS, not a `buildEnv`.
+        //
+        // `buildEnv` was the obvious choice — one store path with a merged
+        // `bin/`, which is exactly what a guest can put on a PATH. It
+        // cannot work from a Mac, measured:
+        //
+        //   error: Cannot build '…-rachna-project-….drv'
+        //   Reason: platform mismatch
+        //   Required system: 'aarch64-linux'
+        //   Current system: 'aarch64-darwin'
+        //
+        // because `buildEnv` is itself a DERIVATION for the guest's system,
+        // and nix refuses a foreign-platform build even when the work is
+        // linking files (`02` §6.9, and the same wall the real guest hits).
+        //
+        // Individual packages are fine — a Mac fetched
+        // `aarch64-linux`'s jq in seconds — because fetching is
+        // substitution and substitution has no platform. So this evaluates
+        // to the LIST, `nix build` fetches each, and `ci/build-guest.sh`
+        // does the merging inside the image where it is just files.
+        //
         // ONE import, bound once. A first version wrote
         // `with import … {}; let pkgs = import … {}; in …`, which imports
         // nixpkgs twice and brings its whole attribute set into scope for
         // no reason.
         let _ = nixpkgs;
         format!(
-            "let pkgs = import <nixpkgs> {{}}; in pkgs.buildEnv {{ \
-             name = \"rachna-project-{}\"; paths = [ {} ]; }}",
-            exec.closure_key(),
-            paths
+            "let pkgs = import <nixpkgs> {{ system = \"{system}\"; }}; \
+             in [ {paths} ]"
         )
     }
 
@@ -254,6 +299,21 @@ impl BuildPlan {
     }
 }
 
+/// The Nix `system` the guest runs.
+///
+/// Linux, always — the guest is a Linux VM however the host is spelled
+/// (`00` §1). The architecture follows the host's, because a guest of a
+/// different architecture would need emulation that `01` §3 does not
+/// consider.
+#[must_use]
+pub fn guest_system() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "aarch64-linux"
+    } else {
+        "x86_64-linux"
+    }
+}
+
 /// Whether a `nix` invocation produced a usable store path.
 ///
 /// # Why this is a function rather than a match guard
@@ -299,6 +359,19 @@ pub fn usable_output(ok: bool, stdout: &str) -> bool {
 #[must_use]
 pub fn would_compile(dry_run_stderr: &str, closure_key: &str) -> Vec<String> {
     let wrapper = format!("rachna-project-{closure_key}");
+    // `buildEnv`'S OWN MACHINERY, which is never cached for the same reason
+    // the wrapper is not: these are tiny text derivations nixpkgs generates
+    // per environment. Measured on a cross-system build — asking for
+    // `aarch64-linux` from a Mac, `--dry-run` reported exactly two things
+    // to build:
+    //
+    //   builder.pl.drv        <- buildEnv's perl script
+    //   rachna-project-….drv  <- the wrapper itself
+    //
+    // and the precheck refused the whole build over `builder.pl`, which is
+    // not a package anyone declared. Treating it as a user-visible compile
+    // would refuse every cross-system project.
+    const MACHINERY: &[&str] = &["builder.pl"];
     let mut names = Vec::new();
     let mut in_build_section = false;
 
@@ -320,6 +393,9 @@ pub fn would_compile(dry_run_stderr: &str, closure_key: &str) -> Vec<String> {
             continue;
         }
         if trimmed.contains(&wrapper) {
+            continue;
+        }
+        if MACHINERY.iter().any(|known| trimmed.contains(known)) {
             continue;
         }
         // `…-jq-1.8.2-bin.drv` reads better as `jq-1.8.2-bin`: the hash is
@@ -507,6 +583,55 @@ mod tests {
     // ---- reading the dry run -------------------------------------------
 
     #[test]
+    fn the_closure_is_built_for_the_guest_not_the_host() {
+        // MEASURED DEFECT, end to end. A project declaring `jq` and
+        // `ripgrep` built a closure, assembled an image, booted, ran its
+        // entrypoint — and then:
+        //
+        //   RACHNA-APP: …/bin/jq: line 1: syntax error: unexpected "("
+        //
+        // because busybox was interpreting a `Mach-O 64-bit arm64
+        // executable` as a shell script. `import <nixpkgs> {}` builds for
+        // the HOST, and the guest is Linux. Everything about the pipeline
+        // worked and every binary in it was for macOS.
+        let plan = BuildPlan::for_spec(&spec(&["jq"]), pinned()).expect("buildable");
+        let expression = plan.expression();
+        assert!(
+            expression.contains("system = \""),
+            "the system must be named, or nixpkgs builds for the host: {expression}"
+        );
+        assert!(
+            expression.contains("-linux"),
+            "the guest is Linux: {expression}"
+        );
+        assert!(
+            !expression.contains("darwin"),
+            "a darwin closure cannot run in the guest: {expression}"
+        );
+
+        // And it matches what `ci/build-guest.sh` uses for the image, or
+        // the closure and the root it is copied into would disagree.
+        assert_eq!(
+            guest_system(),
+            format!("{}-linux", crate::boot::host_arch())
+        );
+    }
+
+    #[test]
+    fn an_explicit_system_overrides_the_default() {
+        // So a cross-architecture image is possible to ask for even though
+        // nothing does yet, and so the default is testable against a
+        // literal rather than against itself.
+        let plan =
+            BuildPlan::for_system(&spec(&["jq"]), pinned(), "x86_64-linux").expect("buildable");
+        assert!(
+            plan.expression().contains("system = \"x86_64-linux\""),
+            "{}",
+            plan.expression()
+        );
+    }
+
+    #[test]
     fn a_usable_output_needs_both_success_and_a_path() {
         // Four mutants survived when this was a match guard inside
         // `commands::build`: the guard replaced with `true`, with `false`,
@@ -543,6 +668,32 @@ mod tests {
         // treating it as a compile would refuse every valid project.
         let out = "this derivation will be built:\n                     /nix/store/z67f-rachna-project-deadbeef12345678.drv\n";
         assert!(would_compile(out, "deadbeef12345678").is_empty());
+    }
+
+    #[test]
+    fn build_envs_own_machinery_is_not_a_user_compile() {
+        // MEASURED on a cross-system build: asking for `aarch64-linux` from
+        // a Mac, `--dry-run` reported two derivations to build — the
+        // wrapper and `builder.pl`, which is the perl script `buildEnv`
+        // generates per environment. The precheck refused the whole build
+        // over `builder.pl`, a thing no user declared:
+        //
+        //   rachna: these packages have no prebuilt binary for this system
+        //     builder.pl
+        //
+        // Refusing that would refuse every cross-system project.
+        let out = "these 2 derivations will be built:\n  \
+                   /nix/store/aaa-builder.pl.drv\n  \
+                   /nix/store/bbb-rachna-project-key.drv\n";
+        assert!(would_compile(out, "key").is_empty());
+
+        // A REAL package alongside the machinery is still reported, or the
+        // exclusion would hide the thing the precheck exists for.
+        let out = "these 3 derivations will be built:\n  \
+                   /nix/store/aaa-builder.pl.drv\n  \
+                   /nix/store/bbb-rachna-project-key.drv\n  \
+                   /nix/store/ccc-ffmpeg-7.1.drv\n";
+        assert_eq!(would_compile(out, "key"), vec!["ffmpeg-7.1"]);
     }
 
     #[test]
@@ -696,10 +847,12 @@ mod tests {
         };
         assert!(!exec.is_bare());
         let plan = BuildPlan::for_spec(&exec, pinned()).expect("a service needs a build");
-        // No packages, so `paths` is empty — a valid `buildEnv` that
-        // produces a closure the service generation can be layered onto.
+        // No packages, so the list is empty — which `nix build` accepts and
+        // which fetches nothing, leaving the image to the service
+        // generation alone. `paths = [ ]` was the old `buildEnv` spelling;
+        // the expression is now the list itself.
         assert!(
-            plan.expression().contains("paths = [  ]"),
+            plan.expression().contains("in [  ]"),
             "{}",
             plan.expression()
         );
@@ -708,33 +861,40 @@ mod tests {
     // ---- the expression itself -----------------------------------------
 
     #[test]
-    fn packages_are_merged_into_one_environment() {
-        // `buildEnv` rather than a list of store paths: ONE path with a
-        // merged `bin/`, which is what a guest can put on a PATH. It also
-        // sidesteps the multi-output problem `ci/build-guest.sh` hit, where
-        // `nix build postgresql_16` prints the `-man` path first.
+    fn the_expression_is_a_list_not_a_build_env() {
+        // `buildEnv` was the first choice — ONE store path with a merged
+        // `bin/`, which is exactly what a guest puts on a PATH. It cannot
+        // be built from a Mac, measured:
+        //
+        //   error: Cannot build '…-rachna-project-….drv'
+        //   Reason: platform mismatch
+        //   Required system: 'aarch64-linux'
+        //   Current system: 'aarch64-darwin'
+        //
+        // because `buildEnv` is itself a derivation FOR THE GUEST, and nix
+        // refuses a foreign-platform build even when the work is linking
+        // files (`02` §6.9). Individual packages fetch fine, because
+        // substitution has no platform — a Mac fetched `aarch64-linux`'s
+        // jq in seconds.
+        //
+        // So the expression is the LIST, `nix build` fetches each, and
+        // `ci/build-guest.sh` merges them into `/opt/packages/bin` inside
+        // the image, where it is just files.
         let plan = BuildPlan::for_spec(&spec(&["jq", "ripgrep"]), pinned()).expect("buildable");
         let expression = plan.expression();
-        assert!(expression.contains("buildEnv"), "{expression}");
         assert!(
-            expression.contains("paths = [ pkgs.jq pkgs.ripgrep ]"),
+            !expression.contains("buildEnv"),
+            "a buildEnv cannot be built for the guest from this host: {expression}"
+        );
+        assert!(
+            expression.contains("[ pkgs.jq pkgs.ripgrep ]"),
             "{expression}"
         );
-    }
 
-    #[test]
-    fn the_environment_is_named_after_the_closure_key() {
-        // So a store path is traceable back to the config that produced it
-        // — otherwise `/nix/store/…-rachna-project-…` is anonymous and
-        // nobody can tell which project a leftover belongs to.
-        let exec = spec(&["jq"]);
-        let plan = BuildPlan::for_spec(&exec, pinned()).expect("buildable");
-        assert!(
-            plan.expression()
-                .contains(&format!("rachna-project-{}", exec.closure_key())),
-            "{}",
-            plan.expression()
-        );
+        // The KEY still names the image directory, even though no store
+        // path carries it any more: `layout::project_guest_dir` uses it and
+        // `Image::find_for` looks there, so the two must agree.
+        assert_eq!(plan.closure_key(), spec(&["jq", "ripgrep"]).closure_key());
     }
 
     #[test]

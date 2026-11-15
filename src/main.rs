@@ -1586,11 +1586,27 @@ mod commands {
             }
         };
 
-        let store_path = built.stdout.trim();
-        if store_path.is_empty() {
+        // SEVERAL paths, one per line, because the expression evaluates to
+        // a LIST rather than a single `buildEnv` — which it has to, since a
+        // Mac cannot build a Linux `buildEnv` (see `closure.rs`). The
+        // merging happens inside the image, where it is just files.
+        //
+        // `-man` and `-doc` outputs are dropped here as well as in the
+        // shell script: `nix build` prints every output of a multi-output
+        // package, and a `-man` path on the guest's PATH would shadow
+        // nothing but still bloat the image.
+        let store_paths: Vec<&str> = built
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .filter(|line| !line.ends_with("-man") && !line.ends_with("-doc"))
+            .collect();
+        if store_paths.is_empty() {
             eprintln!("rachna: the build reported success but printed no store path");
             return ExitCode::from(FAILED);
         }
+        let store_path = store_paths.join("\n");
 
         // RECORDED beside the image, because `nix build --print-out-paths`
         // is the only thing that knows this path and re-running the build
@@ -1611,16 +1627,75 @@ mod commands {
             return ExitCode::from(FAILED);
         }
 
-        println!("  closure: {store_path}");
+        for path in &store_paths {
+            println!("  package: {path}");
+        }
         println!("  recorded: {}", record.display());
-        // HONEST ABOUT WHAT IS LEFT. The closure exists; turning it into a
-        // bootable image is the next step and is not built, so saying
-        // "done" here would be the "declared and never enforced" shape
-        // this project keeps finding.
+        // AND THEN THE IMAGE, because a closure on disk is not something a
+        // project can run. `ci/build-guest.sh` assembles a bootable root
+        // and now takes `RACHNA_CLOSURE` — so this hands it the path it
+        // just built and the entrypoint to start.
+        //
+        // Shelling out to the script rather than reimplementing it: it
+        // already carries every measured finding about what a bootable
+        // image needs — the arch-specific kernel filename, ext4 rather
+        // than busybox's ext2, the two virtiofs modules, the check that
+        // every command the init calls exists. A second assembler would
+        // be a second place for those to be forgotten.
+        println!("assembling the guest image");
+        let entrypoint = exec
+            .entrypoints
+            .iter()
+            .find(|(name, _)| name == "dev")
+            .or_else(|| exec.entrypoints.first())
+            .map(|(_, command)| command.clone())
+            .unwrap_or_default();
+
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/build-guest.sh");
+        if !script.is_file() {
+            // FAILED, not UNIMPLEMENTED: the `commands` module's
+            // `UNIMPLEMENTED` is `cfg(not(macos))`-gated and this command
+            // runs on both platforms. It is also the right code — the
+            // feature exists, this checkout just does not carry the
+            // script, which is a failure rather than a gap.
+            eprintln!(
+                "rachna: cannot find {} — assembling an image needs the \
+                 source checkout, so a release binary cannot do this step yet",
+                script.display()
+            );
+            return ExitCode::from(FAILED);
+        }
+
+        let assembled = std::process::Command::new("bash")
+            .arg(&script)
+            .arg(&dir)
+            .arg(rachna::boot::host_arch())
+            // Space-separated for the shell, which iterates them.
+            .env("RACHNA_CLOSURE", store_paths.join(" "))
+            .env("RACHNA_ENTRYPOINT", &entrypoint)
+            .env("RACHNA_CLOSURE_KEY", plan.closure_key())
+            .status();
+        match assembled {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                eprintln!("rachna: the image build failed ({status})");
+                return ExitCode::from(FAILED);
+            }
+            Err(error) => {
+                eprintln!("rachna: cannot run {}: {error}", script.display());
+                return ExitCode::from(FAILED);
+            }
+        }
+
         println!();
-        println!("The closure is built. Assembling it into a guest image is not");
-        println!("wired up yet, so `rachna start` still boots the base guest");
-        println!("and says so.");
+        println!("  image: {}", dir.display());
+        if entrypoint.is_empty() {
+            println!("  no entrypoint declared — `rachna start` boots a shell");
+        } else {
+            println!("  entrypoint: {entrypoint}");
+        }
+        println!();
+        println!("`rachna start` now boots THIS image, with your packages.");
         ExitCode::from(OK)
     }
 

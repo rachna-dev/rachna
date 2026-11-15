@@ -77,6 +77,32 @@ NODE_PIN="nixpkgs/nixos-25.05"
 # property is that an empty `rachna.nix` works.
 RACHNA_PACKAGES="${RACHNA_PACKAGES-${3-nodejs_22 postgresql_16}}"
 
+# THE PROJECT'S CLOSURE, already built on the host.
+#
+# `rachna build` evaluates `environment.packages` into one `buildEnv` store
+# path (`src/closure.rs`) and records it. Given that path here, its whole
+# closure is copied into the image and its `bin` goes on the guest's PATH —
+# which is the step that was missing between "a closure exists on disk" and
+# "a project can run".
+#
+# A PATH rather than a package list, because the host has already done the
+# evaluation: `19` §3 forbids the guest fetching anything, and re-deriving
+# the closure here would mean two places that decide what a project
+# contains. `26` §6b measured why the guest cannot do it — devenv is in the
+# image and fails at `github.com` because `substituters = mkForce []`.
+#
+# Empty means no project closure, which is the base guest: valid, and what
+# `19` §4.5 requires of an empty `rachna.nix`.
+RACHNA_CLOSURE="${RACHNA_CLOSURE:-}"
+
+# WHAT TO RUN once the guest is up, from `entrypoints`.
+#
+# `rachna.nix` can declare `entrypoints = { dev = "npm run dev"; }`, and
+# until now nothing read them — they were parsed, validated, and discarded.
+# This is the other half of a project running: the packages are present AND
+# something starts.
+RACHNA_ENTRYPOINT="${RACHNA_ENTRYPOINT:-}"
+
 say() { printf '\n▸ %s\n' "$*"; }
 
 say "fetching the guest kernel ($NIX_SYSTEM)"
@@ -272,13 +298,60 @@ test -f "$ROOT/lib/modules/$(basename "$MODULES/lib/modules"/*)/kernel/fs/fuse/v
 # whole list so a package's own dependencies come too — a binary without its
 # libc fails at exec with "not found", which reads like a missing file rather
 # than a missing closure.
-CLOSURE_ROOTS="$PACKAGE_PATHS $GUEST_E2FS"
+# THE PROJECT'S CLOSURE joins the roots, so its whole dependency tree is
+# copied. `nix path-info -r` is what expands it: a `buildEnv` is only
+# symlinks, and without its references the guest would have `bin/jq`
+# pointing at a store path that is not there — which fails at exec with
+# "not found" and reads as a missing binary rather than a missing closure.
+# SEVERAL paths, space separated, because a Mac cannot build a Linux
+# `buildEnv` — nix refuses a foreign-platform derivation even when the work
+# is linking files (`02` §6.9). So the host FETCHES each package, which is
+# substitution and has no platform, and the merging happens here.
+for one in $RACHNA_CLOSURE; do
+  test -d "$one" || {
+    echo "RACHNA_CLOSURE names something that is not a directory: $one" >&2
+    echo "run \`rachna build\` first; it prints the paths it fetched" >&2
+    exit 1
+  }
+done
+if [ -n "$RACHNA_CLOSURE" ]; then
+  say "including $(echo "$RACHNA_CLOSURE" | wc -w | tr -d ' ') project package(s)"
+fi
+CLOSURE_ROOTS="$PACKAGE_PATHS $GUEST_E2FS $RACHNA_CLOSURE"
 # shellcheck disable=SC2086  # word splitting is the point: a LIST of roots
 say "copying closures ($(nix path-info -r $CLOSURE_ROOTS | wc -l | tr -d ' ') paths)"
 # shellcheck disable=SC2086  # as above
 for path in $(nix path-info -r $CLOSURE_ROOTS); do
   cp -a "$path" "$ROOT/nix/store/" 2>/dev/null || true
 done
+
+# ONE `bin` FOR THE PROJECT, merged here rather than by `buildEnv`.
+#
+# `/opt/packages/bin` is what the init puts on PATH, so the guest needs one
+# directory however many packages were declared. Symlinks into the store
+# copies, which are already in the image.
+#
+# FIRST WINS on a collision, matching the order `environment.packages`
+# declares — and a collision is reported rather than silently resolved,
+# because two packages providing `python` is something the user should know
+# about rather than discover at runtime.
+if [ -n "$RACHNA_CLOSURE" ]; then
+  mkdir -p "$ROOT/opt/packages/bin"
+  for one in $RACHNA_CLOSURE; do
+    [ -d "$one/bin" ] || continue
+    for exe in "$one"/bin/*; do
+      [ -e "$exe" ] || continue
+      name=$(basename "$exe")
+      target="$ROOT/opt/packages/bin/$name"
+      if [ -e "$target" ]; then
+        echo "  note: $name is provided by more than one package; keeping the first"
+        continue
+      fi
+      ln -s "$one/bin/$name" "$target"
+    done
+  done
+  say "merged $(find "$ROOT/opt/packages/bin" -type l | wc -l | tr -d ' ') executable(s) into /opt/packages/bin"
+fi
 
 cp "$BUSYBOX/bin/busybox" "$ROOT/bin/busybox"
 chmod +w "$ROOT/bin/busybox"
@@ -336,7 +409,26 @@ MSG
     exit 1
   fi
 done
+# THE ENTRYPOINT IS NOT SUBSTITUTED BY `sed`, and the others are.
+#
+# A store path is safe in a `s|…|…|` replacement; an arbitrary shell
+# command is not. Measured with `entrypoints.dev = "echo HELLO; jq
+# --version | head -1"`:
+#
+#   sed: 1: "s|@ENTRYPOINT@|echo HEL ...": bad flag in substitute command: 'h'
+#
+# because the `|` in the command closed sed's delimiter. Escaping it well
+# enough for every shell metacharacter a user may legitimately write is
+# the kind of quoting problem that is never quite finished — and getting
+# it wrong silently corrupts the command rather than failing.
+#
+# So the command is written to a FILE in the image and the init reads it.
+# No quoting, no delimiter, and `rachna.nix` can contain any command a
+# shell accepts.
+printf '%s\n' "$RACHNA_ENTRYPOINT" > "$ROOT/etc/rachna-entrypoint"
+
 sed -e "s|@POSTGRES@|$POSTGRES|g" -e "s|@NODE@|$NODE|g" -e "s|@E2FS@|$GUEST_E2FS|g" \
+  -e "s|@CLOSURE@|$RACHNA_CLOSURE|g" \
   "$(dirname "$0")/../guest/aarch64-init.sh" > "$ROOT/init"
 # CHECKED HERE, because a syntax error in the guest's init is a kernel
 # panic three minutes into a boot ("Attempted to kill init"), with the
