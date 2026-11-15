@@ -371,6 +371,23 @@ fi
 # with `bad flag in substitute command: 'h'`, because the `|` closed
 # sed's own delimiter. A file has no quoting problem at all, so
 # `rachna.nix` can hold any command a shell accepts.
+# `environment.variables` FIRST, so the entrypoint can use them.
+#
+# Exported one at a time rather than sourced as a script: a value
+# containing a `;` or a backtick would otherwise be EXECUTED, which turns
+# a config field into arbitrary code running as the guest's init. The
+# split is on the first `=` only, so a value may contain them.
+if [ -f /etc/rachna-variables ]; then
+  while IFS= read -r pair; do
+    [ -n "$pair" ] || continue
+    name=${pair%%=*}
+    value=${pair#*=}
+    [ -n "$name" ] || continue
+    export "$name=$value"
+    echo "RACHNA-ENV: $name"
+  done < /etc/rachna-variables
+fi
+
 entrypoint=""
 [ -f /etc/rachna-entrypoint ] && entrypoint=$(cat /etc/rachna-entrypoint)
 case "$entrypoint" in

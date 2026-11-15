@@ -1673,6 +1673,26 @@ mod commands {
             // Space-separated for the shell, which iterates them.
             .env("RACHNA_CLOSURE", store_paths.join(" "))
             .env("RACHNA_ENTRYPOINT", &entrypoint)
+            // `environment.variables`, as `NAME=value` lines.
+            //
+            // Parsed and discarded until now, exactly as `entrypoints`
+            // was: a project could declare `NODE_ENV = "development"` and
+            // the guest never saw it. Measured — an entrypoint echoing
+            // `$GREETING` printed an empty line.
+            //
+            // One string with newlines, which the shell writes to a file
+            // the init sources. Not the process environment, because that
+            // would mean a variable named like one of `build-guest.sh`'s
+            // own (`ARCH`, `OUT`, `ROOT`) silently changing how the image
+            // is assembled.
+            .env(
+                "RACHNA_VARIABLES",
+                exec.variables
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
             .env("RACHNA_CLOSURE_KEY", plan.closure_key())
             .status();
         match assembled {

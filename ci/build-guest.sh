@@ -450,6 +450,15 @@ done
 # shell accepts.
 printf '%s\n' "$RACHNA_ENTRYPOINT" > "$ROOT/etc/rachna-entrypoint"
 
+# `environment.variables`, as `NAME=value` lines the init sources.
+#
+# A FILE, like the entrypoint, and for a sharper reason: these are
+# arbitrary user strings, and putting them in this script's own
+# environment would let a variable named `ARCH` or `ROOT` change how the
+# image is assembled.
+RACHNA_VARIABLES="${RACHNA_VARIABLES:-}"
+printf '%s\n' "$RACHNA_VARIABLES" > "$ROOT/etc/rachna-variables"
+
 # THE DEMO MARKER, which the init tests for. A file rather than a
 # substitution, for the same reason the entrypoint is: the init should not
 # have to be rewritten to change what it runs.
