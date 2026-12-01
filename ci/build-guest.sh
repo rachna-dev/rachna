@@ -208,6 +208,18 @@ GUEST_E2FS=$(nix build --no-link --print-out-paths \
   "$PINNED#legacyPackages.${NIX_SYSTEM}.e2fsprogs" | grep -- '-bin$' | head -1)
 test -x "$GUEST_E2FS/bin/mke2fs" || { echo "no mke2fs in $GUEST_E2FS" >&2; exit 1; }
 
+# THE GUEST AGENT, cross-compiled for the guest's arch (guest/build-agent.nix).
+# This is the ONE thing in the image that is compiled rather than
+# substituted — a vsock listener has no prebuilt equivalent in the cache
+# (nixpkgs' socat is built without vsock; verified). The cross rustc is
+# itself a prebuilt host binary, so this runs on a Mac with no Linux builder.
+say "building the guest agent for $ARCH (cross)"
+GUEST_AGENT=$(ARCH="$ARCH" nix build --impure --no-link --print-out-paths \
+  -f "$(dirname "$0")/../guest/build-agent.nix")
+test -x "$GUEST_AGENT/bin/rachna-guest-agent" || {
+  echo "no rachna-guest-agent in $GUEST_AGENT" >&2; exit 1;
+}
+
 # EVERY fetched package must be a GUEST-arch Linux binary, or `nix build`
 # silently gave us the host's build — which fails at boot with no useful
 # message.
@@ -221,7 +233,7 @@ case "$ARCH" in
   aarch64) want='ELF.*aarch64' ;;
   x86_64)  want='ELF.*x86-64' ;;
 esac
-for path in $PACKAGE_PATHS $GUEST_E2FS; do
+for path in $PACKAGE_PATHS $GUEST_E2FS $GUEST_AGENT; do
   # The first actual ELF in the package's `bin`, if it has one. A package
   # may legitimately ship no executables (a library, a font) — that is not
   # an error, so an empty `bin` is skipped rather than failing.
@@ -295,6 +307,15 @@ for module in fuse virtiofs; do
   cp "$MODULES/$FUSEDIR/$module.ko.xz" "$ROOT/$FUSEDIR/" 2>/dev/null \
     || cp "$MODULES/$FUSEDIR/$module.ko" "$ROOT/$FUSEDIR/"
 done
+# The vsock modules the guest agent needs (virtio-vsock transport + core).
+# Copied BEFORE the `xz -d` pass below so they are decompressed with the rest.
+VSOCKDIR="lib/modules/$MODVER/kernel/net/vmw_vsock"
+mkdir -p "$ROOT/$VSOCKDIR"
+for module in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
+  cp "$MODULES/$VSOCKDIR/$module.ko.xz" "$ROOT/$VSOCKDIR/" 2>/dev/null \
+    || cp "$MODULES/$VSOCKDIR/$module.ko" "$ROOT/$VSOCKDIR/" \
+    || { echo "missing vsock module $module — the guest agent cannot listen" >&2; exit 1; }
+done
 chmod -R u+w "$ROOT/lib/modules"
 # Decompressed: busybox's `insmod` does not handle .xz, and the guest has
 # no `modprobe` to do it for us.
@@ -337,7 +358,7 @@ done
 if [ -n "$RACHNA_CLOSURE" ]; then
   say "including $(echo "$RACHNA_CLOSURE" | wc -w | tr -d ' ') project package(s)"
 fi
-CLOSURE_ROOTS="$PACKAGE_PATHS $GUEST_E2FS $RACHNA_CLOSURE"
+CLOSURE_ROOTS="$PACKAGE_PATHS $GUEST_E2FS $GUEST_AGENT $RACHNA_CLOSURE"
 # shellcheck disable=SC2086  # word splitting is the point: a LIST of roots
 say "copying closures ($(nix path-info -r $CLOSURE_ROOTS | wc -l | tr -d ' ') paths)"
 # shellcheck disable=SC2086  # as above
@@ -470,7 +491,7 @@ if [ -n "$RACHNA_DEMO" ]; then
 fi
 
 sed -e "s|@POSTGRES@|$POSTGRES|g" -e "s|@NODE@|$NODE|g" -e "s|@E2FS@|$GUEST_E2FS|g" \
-  -e "s|@CLOSURE@|$RACHNA_CLOSURE|g" \
+  -e "s|@CLOSURE@|$RACHNA_CLOSURE|g" -e "s|@GUEST_AGENT@|$GUEST_AGENT|g" \
   "$(dirname "$0")/../guest/aarch64-init.sh" > "$ROOT/init"
 # CHECKED HERE, because a syntax error in the guest's init is a kernel
 # panic three minutes into a boot ("Attempted to kill init"), with the

@@ -1,0 +1,328 @@
+//! The in-guest agent: what `rachna exec` and the interactive shell of
+//! `rachna start` actually talk to inside the VM.
+//!
+//! Two listeners on the virtio-vsock device, both host-chosen fixed ports
+//! (the guest LISTENS; it never dials out — `01` §2.5's rule that the
+//! untrusted side does not pick addresses):
+//!
+//! - port 42424 (`agent`): the framed protocol from `rachna::transport`,
+//!   served by `rachna::agent::serve` — this is `rachna exec`.
+//! - port 42425 (`shell`): a pty running the login shell per connection —
+//!   this is what `rachna start` attaches your terminal to.
+//!
+//! # Why this crate allows `unsafe`
+//!
+//! AGENTS.md's "one crate" rule names the guest-side binary as the one
+//! legitimate split, and the host crate denies `unsafe_code` except in the
+//! VZ binding (enforced by `tests/unsafe_containment.rs`). AF_VSOCK,
+//! `fork`, `TIOCSCTTY` and `execv` are raw syscalls; this crate is where
+//! they live. It links the `rachna` lib only for the protocol modules —
+//! the host backend (`src/backend`, the broker, the policy engine) is not
+//! linked into a guest binary.
+
+#![allow(
+    unsafe_code,
+    reason = "guest-side crate — the sanctioned exception; vsock/fork/pty/exec are raw syscalls (see module doc)"
+)]
+// Same convention as the host lib: tests may unwrap/expect/panic.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::process::ExitCode;
+
+/// vsock port for the framed exec protocol (`rachna exec`).
+pub const AGENT_PORT: u32 = 42424;
+/// vsock port for the interactive shell (`rachna start` at a terminal).
+pub const SHELL_PORT: u32 = 42425;
+
+fn main() -> ExitCode {
+    let mode = std::env::args().nth(1).unwrap_or_else(|| "all".to_owned());
+    match mode.as_str() {
+        "agent" => run_agent(AGENT_PORT),
+        "shell" => run_shell(SHELL_PORT),
+        "all" => {
+            // Two listeners, one thread each; a dead listener is a dead
+            // feature, so a panic in one must not take the other down.
+            let agent = std::thread::spawn(|| run_agent(AGENT_PORT));
+            let shell = std::thread::spawn(|| run_shell(SHELL_PORT));
+            let a = agent.join();
+            let s = shell.join();
+            let ok = |r: std::thread::Result<ExitCode>| matches!(r, Ok(code) if code == ExitCode::from(0));
+            if ok(a) && ok(s) {
+                ExitCode::from(0)
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        other => {
+            eprintln!("rachna-guest-agent: unknown mode {other:?} (agent|shell|all)");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Serves the framed exec protocol on a vsock port.
+fn run_agent(port: u32) -> ExitCode {
+    let listener = match listen_vsock(port) {
+        Ok(fd) => fd,
+        Err(error) => {
+            eprintln!("rachna-guest-agent: cannot listen on vsock {port}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    eprintln!("rachna-guest-agent: agent listening on vsock {port}");
+    loop {
+        match accept(listener.as_raw_fd()) {
+            Ok(fd) => {
+                // One thread per connection: `serve` blocks until the host
+                // hangs up, and execs must not serialize behind a shell.
+                std::thread::spawn(move || {
+                    // SAFETY: `fd` is a freshly accepted socket owned by
+                    // this thread; File takes ownership so it closes on drop.
+                    let stream = unsafe { std::fs::File::from_raw_fd(fd) };
+                    let mut conn =
+                        rachna::transport::Connection::new(stream, rachna::transport::Side::Agent);
+                    let _ = rachna::agent::serve(&mut conn, rachna::agent::run_with_shell);
+                });
+            }
+            Err(error) => {
+                eprintln!("rachna-guest-agent: accept failed: {error}");
+            }
+        }
+    }
+}
+
+/// Serves an interactive pty shell on a vsock port.
+fn run_shell(port: u32) -> ExitCode {
+    let listener = match listen_vsock(port) {
+        Ok(fd) => fd,
+        Err(error) => {
+            eprintln!("rachna-guest-agent: cannot listen on vsock {port}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    eprintln!("rachna-guest-agent: shell listening on vsock {port}");
+    loop {
+        match accept(listener.as_raw_fd()) {
+            Ok(conn_fd) => {
+                // SAFETY: fork in a single-threaded accept loop is sound;
+                // the child never returns (it execs or _exits).
+                let pid = unsafe { libc::fork() };
+                if pid == 0 {
+                    // Child: bridge this connection to a pty shell, then die.
+                    unsafe { libc::close(listener.as_raw_fd()) };
+                    let code = serve_shell_connection(conn_fd);
+                    unsafe { libc::_exit(code) };
+                }
+                // Parent: hand the connection to the child, reap lazily.
+                unsafe { libc::close(conn_fd) };
+                reap();
+            }
+            Err(error) => {
+                eprintln!("rachna-guest-agent: accept failed: {error}");
+            }
+        }
+    }
+}
+
+/// Bridges one vsock connection to a fresh pty running the login shell,
+/// in `/workspace` with the init-exported environment. Returns the exit
+/// code for the child process.
+fn serve_shell_connection(conn_fd: RawFd) -> i32 {
+    // SAFETY: openpty fills both out-params with fresh fds; null termios
+    // and winsize mean defaults.
+    let mut master: libc::c_int = -1;
+    let mut slave: libc::c_int = -1;
+    if unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut::<libc::c_char>(),
+            std::ptr::null_mut::<libc::termios>(),
+            std::ptr::null_mut::<libc::winsize>(),
+        )
+    } != 0
+    {
+        return 1;
+    }
+    // SAFETY: fork; the child becomes the shell, the parent relays.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe {
+            libc::setsid();
+            // Make the pty slave the controlling terminal so job control
+            // (Ctrl-C, Ctrl-Z) reaches the shell, not nothing.
+            libc::ioctl(slave, libc::TIOCSCTTY.into(), 0 as libc::c_ulong);
+            libc::dup2(slave, 0);
+            libc::dup2(slave, 1);
+            libc::dup2(slave, 2);
+        }
+        if std::path::Path::new("/workspace").is_dir() {
+            let _ = std::env::set_current_dir("/workspace");
+        }
+        std::env::set_var("TERM", "xterm");
+        // SAFETY: execv replaces the child; the argv strings outlive the
+        // call because execv copies them into the new image on success and
+        // we _exit on failure.
+        // Login shell by CONVENTION: argv[0] starts with a dash. Passing
+        // "-sh" as an argument is an illegal option to busybox sh (measured:
+        // "/bin/sh: illegal option -h", and the shell died on first connect).
+        let sh = c"/bin/sh";
+        let argv = [c"-sh".as_ptr(), std::ptr::null()];
+        unsafe { libc::execv(sh.as_ptr(), argv.as_ptr()) };
+        unsafe { libc::_exit(127) };
+    }
+    // Parent of the shell: relay bytes between the vsock connection and the
+    // pty master until either side closes.
+    let _ = relay(conn_fd, master);
+    unsafe { libc::close(master) };
+    // Reap the shell so it does not linger as a zombie.
+    unsafe {
+        libc::waitpid(pid, std::ptr::null_mut(), 0);
+    }
+    0
+}
+
+/// Pumps bytes between two fds until either closes. Generic over the fd
+/// kinds so it is testable on the host with socketpairs (the vsock socket
+/// and the pty master are both just fds to `poll`).
+fn relay(a: RawFd, b: RawFd) -> std::io::Result<()> {
+    use rustix::event::{poll, PollFd, PollFlags};
+    use std::os::fd::BorrowedFd;
+    // SAFETY: both fds are owned by the caller and outlive the loop.
+    let borrowed = |fd: RawFd| unsafe { BorrowedFd::borrow_raw(fd) };
+    let ba = borrowed(a);
+    let bb = borrowed(b);
+    let mut fds = [
+        PollFd::new(&ba, PollFlags::IN),
+        PollFd::new(&bb, PollFlags::IN),
+    ];
+    let mut buf = [0u8; 4096];
+    loop {
+        poll(&mut fds, None)?;
+        for (i, fd) in [a, b].iter().enumerate() {
+            if fds[i].revents().contains(PollFlags::IN) {
+                // SAFETY: both fds are live for the whole loop.
+                let n = unsafe { libc::read(*fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    return Ok(()); // EOF or error on this side: session over
+                }
+                let other = if i == 0 { b } else { a };
+                // SAFETY: `other` is the peer fd, live for the whole loop.
+                let mut written = 0;
+                while written < n as usize {
+                    let w = unsafe {
+                        libc::write(
+                            other,
+                            buf[written..n as usize].as_ptr().cast(),
+                            n as usize - written,
+                        )
+                    };
+                    if w <= 0 {
+                        return Ok(());
+                    }
+                    written += w as usize;
+                }
+            }
+        }
+    }
+}
+
+/// Reaps finished children without blocking the accept loop.
+fn reap() {
+    loop {
+        // SAFETY: waitpid with WNOHANG on our own children.
+        let done = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+        if done <= 0 {
+            return;
+        }
+    }
+}
+
+/// Listens on a virtio-vsock port, bound to any local CID.
+#[cfg(target_os = "linux")]
+fn listen_vsock(port: u32) -> std::io::Result<std::os::unix::io::OwnedFd> {
+    use std::os::unix::io::OwnedFd;
+    // SAFETY: plain socket setup; the fd is checked before use below.
+    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: zeroed is valid for sockaddr_vm (plain integers); the three
+    // fields that matter are set right after. (svm_zero's length differs
+    // between platforms, which is why the struct is not literal-built.)
+    let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+    addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+    addr.svm_port = port;
+    addr.svm_cid = libc::VMADDR_CID_ANY;
+    // SAFETY: `addr` is a valid sockaddr_vm of the right size.
+    let bound = unsafe {
+        libc::bind(
+            fd,
+            &addr as *const libc::sockaddr_vm as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+        )
+    };
+    if bound < 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(error);
+    }
+    // SAFETY: fd is a bound vsock socket.
+    if unsafe { libc::listen(fd, 8) } < 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(error);
+    }
+    // SAFETY: fd is a live listening socket; ownership moves to the caller.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Non-Linux hosts have no AF_VSOCK; the gate still compiles this crate on
+/// macOS so its relay/pty logic is testable there.
+#[cfg(not(target_os = "linux"))]
+fn listen_vsock(_port: u32) -> std::io::Result<std::os::unix::io::OwnedFd> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "AF_VSOCK exists only in the Linux guest",
+    ))
+}
+
+/// Accepts one connection, returning the raw fd (caller owns it).
+fn accept(listener: RawFd) -> std::io::Result<RawFd> {
+    // SAFETY: listener is a live listening socket owned by the caller.
+    let fd = unsafe { libc::accept(listener, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    /// The relay moves bytes both ways and ends when one side closes — the
+    /// shape of the shell bridge, tested with a socketpair in place of the
+    /// vsock socket and the pty master.
+    #[test]
+    fn relay_moves_bytes_both_ways_until_eof() {
+        let (a, mut b) = UnixStream::pair().expect("pair");
+        let (c, mut d) = UnixStream::pair().expect("pair");
+        // a<->c is the relay under test; b and d are the test ends.
+        let relay = std::thread::spawn(move || {
+            relay(a.as_raw_fd(), c.as_raw_fd()).expect("relay");
+        });
+        use std::io::{Read, Write};
+        b.write_all(b"ping").expect("write");
+        let mut buf = [0u8; 4];
+        d.read_exact(&mut buf).expect("read");
+        assert_eq!(&buf, b"ping");
+        d.write_all(b"pong").expect("write");
+        b.read_exact(&mut buf).expect("read");
+        assert_eq!(&buf, b"pong");
+        drop(b); // close one end: the relay must return
+        relay.join().expect("relay thread");
+    }
+}

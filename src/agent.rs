@@ -169,7 +169,12 @@ pub fn serve_one<S: Read + Write>(
         // The host may not send these, and `transport.rs`'s `Side` already
         // refuses them on receive. Written out rather than left to a
         // wildcard so adding a kind is a compile error here.
-        Kind::Stdout | Kind::Stderr | Kind::Exited | Kind::Pong => {
+        //
+        // `Shell`/`Stdin` are host→agent kinds the GUEST agent does not
+        // implement (an interactive shell is a supervisor-relayed console,
+        // not something the untrusted guest binary serves); the direction
+        // check lets them arrive here, so they are refused explicitly.
+        Kind::Stdout | Kind::Stderr | Kind::Exited | Kind::Pong | Kind::Shell | Kind::Stdin => {
             Err(AgentError::Transport(TransportError::Protocol(
                 crate::protocol::ProtocolError::WrongDirection { kind: request.kind },
             )))

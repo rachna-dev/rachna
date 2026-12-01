@@ -32,7 +32,14 @@ $ rachna start
 started
   console: ~/.rachna/projects/todo-api-ae1b5d9d/run/console.log
   stop it with: rachna stop
+
+/workspace # npm run dev        <- at a terminal, `start` drops you INTO the
+                                   guest shell (like `devenv shell`); `exit`
+                                   leaves the VM running
 ```
+
+In another tab, while it runs: `rachna exec "npm test"` runs a command inside
+the same running VM and streams its output.
 
 You press `a`. There is no flag that skips this at a terminal — `--accept` exists
 for CI and does nothing when stdin is a TTY, deliberately: a flag that worked

@@ -127,6 +127,13 @@ impl<S> Connection<S> {
     pub const fn side(&self) -> Side {
         self.side
     }
+
+    /// The underlying stream — e.g. to dup its fd so a second handle can
+    /// write while this one blocks in `receive`.
+    #[must_use]
+    pub const fn stream(&self) -> &S {
+        &self.stream
+    }
 }
 
 impl<S: Write> Connection<S> {

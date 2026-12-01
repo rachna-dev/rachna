@@ -57,6 +57,7 @@ use std::time::Duration;
 pub fn serve_api(
     socket: &Path,
     agent_fd: std::sync::Arc<dyn Fn() -> Option<std::os::unix::io::OwnedFd> + Send + Sync>,
+    shell_fd: std::sync::Arc<dyn Fn() -> Option<std::os::unix::io::OwnedFd> + Send + Sync>,
 ) -> std::io::Result<()> {
     use crate::protocol::{Exited, Kind};
     use crate::transport::{Connection, Message, Side};
@@ -65,10 +66,30 @@ pub fn serve_api(
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let agent_fd = agent_fd.clone();
+        let shell_fd = shell_fd.clone();
         std::thread::spawn(move || {
             let mut conn = Connection::new(stream, Side::Agent);
             loop {
                 match conn.receive() {
+                    Ok(Message {
+                        kind: Kind::Shell, ..
+                    }) => {
+                        match shell_fd() {
+                            // relay_shell sends the Exited frame itself when
+                            // the guest side closes.
+                            Some(fd) => relay_shell(&mut conn, fd),
+                            None => {
+                                let _ = conn.send(
+                                    Kind::Stderr,
+                                    b"rachna: the guest shell is not connected - the \
+                                      image may not expose one yet\n",
+                                );
+                                let _ = conn.send(Kind::Exited, &Exited { code: 125 }.encode());
+                            }
+                        }
+                        // One shell per connection, then the CLI hangs up.
+                        break;
+                    }
                     Ok(Message {
                         kind: Kind::Exec,
                         body,
@@ -112,6 +133,95 @@ pub fn serve_api(
         });
     }
     Ok(())
+}
+
+/// Relays an interactive shell session between the CLI connection and the
+/// guest's shell vsock fd: CLI `Stdin` frames are written raw to the guest,
+/// guest bytes come back as `Stdout` frames, and an empty `Stdin` frame
+/// (end of input) half-closes the guest's write side so its shell sees EOF.
+///
+/// The guest→CLI direction runs on a reader thread and sends the `Exited`
+/// frame itself when the guest closes — the CLI→guest loop cannot learn
+/// that from a blocked `receive`, so signalling it from there would
+/// deadlock the session at shell exit.
+#[cfg(unix)]
+fn relay_shell(
+    conn: &mut crate::transport::Connection<std::os::unix::net::UnixStream>,
+    shell: std::os::unix::io::OwnedFd,
+) {
+    use crate::protocol::{Exited, Kind};
+    use crate::transport::{Connection, Message, Side};
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+    use std::sync::{Arc, Mutex};
+
+    // The CLI stream is needed for both directions at once (receive Stdin,
+    // send Stdout/Exited), so the writer gets its own dup.
+    let Ok(cli_writer) = conn.stream().try_clone() else {
+        return;
+    };
+    let cli_writer = Arc::new(Mutex::new(Connection::new(cli_writer, Side::Agent)));
+    // Likewise the guest fd: the reader thread pumps guest -> CLI while the
+    // loop below writes CLI -> guest.
+    let Ok(reader_fd) = rustix::io::dup(shell.as_fd()) else {
+        return;
+    };
+    let writer = cli_writer.clone();
+    let reader = std::thread::spawn(move || {
+        let mut guest = std::fs::File::from(reader_fd);
+        let mut buf = vec![0u8; crate::agent::CHUNK];
+        loop {
+            match guest.read(&mut buf) {
+                Ok(0) => {
+                    // Guest shell exited: this is the session's end, and the
+                    // only place that knows it (the CLI->guest loop is
+                    // blocked in receive).
+                    if let Ok(mut w) = writer.lock() {
+                        let _ = w.send(Kind::Exited, &Exited { code: 0 }.encode());
+                    }
+                    return;
+                }
+                Ok(n) => {
+                    let sent = writer.lock().map(|mut w| w.send(Kind::Stdout, &buf[..n]));
+                    if sent.is_err() || matches!(sent, Ok(Err(_))) {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    });
+
+    let mut guest = std::fs::File::from(shell);
+    loop {
+        match conn.receive() {
+            Ok(Message {
+                kind: Kind::Stdin,
+                body,
+            }) => {
+                let bytes = body.for_diagnostics_only();
+                if bytes.is_empty() {
+                    // EOF marker: half-close so the guest shell sees end of input.
+                    let _ = rustix::net::shutdown(guest.as_fd(), rustix::net::Shutdown::Write);
+                } else if guest.write_all(bytes).is_err() {
+                    break;
+                }
+            }
+            Ok(Message {
+                kind: Kind::Ping, ..
+            }) => {
+                if let Ok(mut w) = cli_writer.lock() {
+                    let _ = w.send(Kind::Pong, &[]);
+                }
+            }
+            // CLI hung up, or the wire broke.
+            _ => break,
+        }
+    }
+    // Make sure the guest sees end-of-input even if the CLI vanished
+    // mid-line, then reap the reader — it ends when the guest closes.
+    let _ = rustix::net::shutdown(guest.as_fd(), rustix::net::Shutdown::Write);
+    let _ = reader.join();
 }
 
 /// How long to wait for a virtiofsd socket before giving up.

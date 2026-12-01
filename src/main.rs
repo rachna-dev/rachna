@@ -128,6 +128,50 @@ fn run(command: Command) -> ExitCode {
     }
 }
 
+/// Puts the terminal in cbreak mode for the duration of a guest shell and
+/// restores the original attributes on drop — including on the error paths,
+/// because a terminal left in cbreak after `rachna start` returns is a
+/// broken shell. rustix's termios is safe Rust, so this needs no `unsafe`
+/// (which this crate denies outside the VZ binding).
+#[cfg(unix)]
+struct RawMode {
+    // A dup of fd 0, owned — holding a BorrowedFd would borrow `stdin`,
+    // which the shell relay then needs to move into its forwarder thread.
+    fd: std::os::fd::OwnedFd,
+    original: rustix::termios::Termios,
+}
+
+#[cfg(unix)]
+impl RawMode {
+    fn enter() -> std::io::Result<Self> {
+        use rustix::termios::{
+            tcgetattr, tcsetattr, InputModes, LocalModes, OptionalActions, SpecialCodeIndex,
+        };
+        use std::os::fd::AsFd;
+        let fd = rustix::io::dup(std::io::stdin().as_fd())?;
+        let original = tcgetattr(&fd)?;
+        let mut cbreak = original.clone();
+        cbreak.local_modes -= LocalModes::ICANON
+            | LocalModes::ECHO
+            | LocalModes::ECHOE
+            | LocalModes::ECHOK
+            | LocalModes::IEXTEN;
+        cbreak.input_modes -= InputModes::ICRNL | InputModes::IXON | InputModes::ISTRIP;
+        cbreak.special_codes[SpecialCodeIndex::VMIN] = 1;
+        cbreak.special_codes[SpecialCodeIndex::VTIME] = 0;
+        tcsetattr(&fd, OptionalActions::Now, &cbreak)?;
+        Ok(Self { fd, original })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        use rustix::termios::{tcsetattr, OptionalActions};
+        let _ = tcsetattr(&self.fd, OptionalActions::Now, &self.original);
+    }
+}
+
 /// The verbs that do something, kept out of `main`'s dispatch.
 ///
 /// `main.rs` is untested by design (`01` §7: the library is tested without a
@@ -381,39 +425,139 @@ mod commands {
             Ok(_) => {}
         }
         let socket = context.paths().api_socket();
-        let stream = match std::os::unix::net::UnixStream::connect(&socket) {
-            Ok(stream) => stream,
-            Err(_) => {
-                eprintln!(
-                    "rachna: the running environment is not listening on {} — it was \
-                     started before exec support, or its supervisor is gone",
-                    socket.display()
-                );
-                return ExitCode::from(REFUSED);
+        // The api socket is bound before the guest's agent is connected, so
+        // an exec in the first moments of a `start` gets 125 + "not
+        // connected". Retry that specific answer briefly; anything else is
+        // final.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let stream = match std::os::unix::net::UnixStream::connect(&socket) {
+                Ok(stream) => stream,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
+                Err(_) => {
+                    eprintln!(
+                        "rachna: the running environment is not listening on {} — it was \
+                         started before exec support, or its supervisor is gone",
+                        socket.display()
+                    );
+                    return ExitCode::from(REFUSED);
+                }
+            };
+            let mut conn =
+                rachna::transport::Connection::new(stream, rachna::transport::Side::Host);
+            let stdout = std::io::stdout();
+            let stderr = std::io::stderr();
+            let mut out = stdout.lock();
+            let mut err = stderr.lock();
+            let mut not_connected = false;
+            let result = rachna::remote::exec(&mut conn, command, &mut |kind, bytes| match kind {
+                rachna::protocol::Kind::Stdout => {
+                    let _ = out.write_all(bytes);
+                    let _ = out.flush();
+                }
+                rachna::protocol::Kind::Stderr => {
+                    if bytes.windows(13).any(|w| w == b"not connected") {
+                        not_connected = true;
+                    }
+                    let _ = err.write_all(bytes);
+                    let _ = err.flush();
+                }
+                _ => {}
+            });
+            if not_connected && matches!(result, Ok(125)) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                continue;
             }
-        };
-        let mut conn = rachna::transport::Connection::new(stream, rachna::transport::Side::Host);
-        let stdout = std::io::stdout();
-        let stderr = std::io::stderr();
-        let mut out = stdout.lock();
-        let mut err = stderr.lock();
-        let result = rachna::remote::exec(&mut conn, command, &mut |kind, bytes| match kind {
-            rachna::protocol::Kind::Stdout => {
-                let _ = out.write_all(bytes);
-                let _ = out.flush();
+            return match result {
+                Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(FAILED)),
+                Err(error) => {
+                    eprintln!("rachna: {error}");
+                    ExitCode::from(FAILED)
+                }
+            };
+        }
+    }
+
+    /// Attaches this terminal to the running guest's shell — the
+    /// devenv-shell half of `start` (`00` §5.2: the shell is Ring 0 *inside*
+    /// the VM; the boundary is the VM, so this grants nothing on the host).
+    ///
+    /// Boots nothing itself: the caller has already ensured the environment
+    /// is up. `exit`/Ctrl-D ends the shell and returns to the host prompt
+    /// with the environment still running; `rachna stop` stops it.
+    #[cfg(unix)]
+    pub(crate) fn attach_shell(context: &run::Context) -> ExitCode {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let socket = context.paths().api_socket();
+        // The api socket is bound before the guest finishes booting, so the
+        // first Shell can land while the shell channel is still connecting
+        // (the supervisor answers 125 + "not connected" in that window).
+        // Retry that specific answer for up to ~15s; anything else is final.
+        let raw = crate::RawMode::enter().ok();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let stream = match UnixStream::connect(&socket) {
+                Ok(stream) => stream,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
+                Err(_) => {
+                    // The environment IS running; only the attach failed (it
+                    // was started by an older binary). That is not a failure
+                    // of `start` as a whole.
+                    eprintln!(
+                        "rachna: the running environment is not listening on {} — it was \
+                         started before shell support, or its supervisor is gone",
+                        socket.display()
+                    );
+                    drop(raw);
+                    return ExitCode::from(OK);
+                }
+            };
+            let mut conn =
+                rachna::transport::Connection::new(stream, rachna::transport::Side::Host);
+            println!(
+                "rachna: in the guest shell — `exit` or Ctrl-D leaves the environment \
+                 running; `rachna stop` stops it"
+            );
+            let stdout = std::io::stdout();
+            let stderr = std::io::stderr();
+            let mut out = stdout.lock();
+            let mut err = stderr.lock();
+            let mut not_connected = false;
+            let result =
+                rachna::remote::shell(&mut conn, std::io::stdin(), &mut |kind, bytes| match kind {
+                    rachna::protocol::Kind::Stdout => {
+                        let _ = out.write_all(bytes);
+                        let _ = out.flush();
+                    }
+                    rachna::protocol::Kind::Stderr => {
+                        if bytes.windows(13).any(|w| w == b"not connected") {
+                            not_connected = true;
+                        }
+                        let _ = err.write_all(bytes);
+                        let _ = err.flush();
+                    }
+                    _ => {}
+                });
+            if not_connected && matches!(result, Ok(125)) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                continue;
             }
-            rachna::protocol::Kind::Stderr => {
-                let _ = err.write_all(bytes);
-                let _ = err.flush();
-            }
-            _ => {}
-        });
-        match result {
-            Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(FAILED)),
-            Err(error) => {
-                eprintln!("rachna: {error}");
-                ExitCode::from(FAILED)
-            }
+            drop(raw); // restore the terminal before anything else prints
+            return match result {
+                Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(FAILED)),
+                Err(error) => {
+                    eprintln!("rachna: {error}");
+                    ExitCode::from(FAILED)
+                }
+            };
         }
     }
 
@@ -484,6 +628,11 @@ mod commands {
         match run::already_running(&context) {
             Ok(running) if !running.is_empty() && !supervise => {
                 println!("already running ({} process(es))", running.processes.len());
+                // devenv-shell UX: `start` is the way IN, so an already
+                // running environment still attaches at a terminal.
+                if context.interactive {
+                    return attach_shell(&context);
+                }
                 return ExitCode::from(OK);
             }
             Ok(_) => {}
@@ -687,7 +836,13 @@ mod commands {
         // CLI — so the flag only matters on macOS.
         #[cfg(target_os = "macos")]
         if !supervise {
-            return spawn_supervisor(context, accepted);
+            let code = spawn_supervisor(context, accepted);
+            // Boot-then-attach: at a terminal, `start` ends inside the guest
+            // shell, not back at the host prompt.
+            if code == ExitCode::from(OK) && context.interactive {
+                return attach_shell(context);
+            }
+            return code;
         }
         // Both discarded on Linux, for the same reason: there is no
         // supervisor to spawn, so neither the flag nor the approval that
@@ -970,25 +1125,53 @@ mod commands {
         // then serve the project-local unix socket. A missing agent is a
         // NOTE, not a refusal — an image that does not ship rachna-agent
         // still boots and runs; only exec is unavailable.
-        if let Err(error) = guest.connect_agent() {
-            eprintln!("rachna: note — {error}");
-        }
-        // The api socket is served even when the agent is not connected: an
-        // exec then reports "guest agent is not connected" per request,
-        // instead of the socket being absent and exec unable to tell that
-        // apart from a supervisor that predates exec support.
+        // THE API SOCKET is bound BEFORE the vsock connects below: the
+        // parent reports "started" as soon as the guest's console marker
+        // appears, and a `start` at a terminal attaches immediately after —
+        // if the socket were bound only after the (up-to-30s) vsock
+        // connects, the attach would race them and fail with "not
+        // listening". The connectors read slots the connects fill in
+        // afterwards, so an early exec gets "not connected", not a missing
+        // socket.
         let api_socket = paths.api_socket();
-        let connector = guest.agent_connector();
+        let agent_connector = guest.agent_connector();
+        let shell_connector = guest.shell_connector();
         let _ = std::thread::Builder::new()
             .name("rachna-api".to_owned())
             .spawn(move || {
-                if let Err(error) = rachna::supervise::serve_api(&api_socket, connector) {
+                if let Err(error) =
+                    rachna::supervise::serve_api(&api_socket, agent_connector, shell_connector)
+                {
                     eprintln!(
                         "rachna: the api socket on {} failed: {error}",
                         api_socket.display()
                     );
                 }
             });
+        // Ready markers: `start` waits for these before reporting success,
+        // so the first `exec`/attach after "started" does not race the
+        // connects (which can each take up to 30s on a slow boot).
+        match guest.connect_agent() {
+            Ok(()) => {
+                let _ = std::fs::write(paths.agent_ready(), b"");
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(paths.agent_ready());
+                eprintln!("rachna: note — {error}");
+            }
+        }
+        // Same for the interactive shell port: `rachna start` at a terminal
+        // attaches through it, and a missing listener is a per-request note,
+        // not a missing socket.
+        match guest.connect_shell() {
+            Ok(()) => {
+                let _ = std::fs::write(paths.shell_ready(), b"");
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(paths.shell_ready());
+                eprintln!("rachna: note — {error}");
+            }
+        }
 
         // Waits for the guest to say it is up, rather than printing
         // "started" the moment the hypervisor returns. `02` §6.3 measured a
@@ -1345,6 +1528,27 @@ mod commands {
                 .unwrap_or_default()
                 .contains(GUEST_READY_MARKER)
             {
+                // The console marker proves the GUEST booted; the api socket
+                // proves the SUPERVISOR got far enough to serve exec/shell.
+                // "started" must mean both — otherwise an attach right after
+                // `start` races the supervisor's bind and fails "not
+                // listening".
+                // The console marker proves the GUEST booted; the api socket
+                // and ready markers prove the SUPERVISOR got far enough to
+                // serve exec/shell. "started" must mean all of it — otherwise
+                // an attach right after `start` races the supervisor's bind
+                // and fails "not listening". Bounded: on an image without the
+                // guest agent the markers never appear, and "started" must
+                // still print.
+                let api = paths.api_socket();
+                let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
+                while std::time::Instant::now() < ready_deadline {
+                    if api.exists() && paths.agent_ready().exists() && paths.shell_ready().exists()
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
                 println!("started");
                 println!("  console: {}", console.display());
                 println!("  stop it with: rachna stop");

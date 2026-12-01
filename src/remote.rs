@@ -76,10 +76,86 @@ where
             // and framed, and anything it must not send is refused by
             // `receive` before it gets here.
             Kind::Pong => {}
-            // Unreachable: `receive` refuses an Exec arriving at the host.
-            Kind::Exec | Kind::Ping => unreachable!("direction is enforced by the transport"),
+            // Unreachable: `receive` refuses host→agent kinds arriving at
+            // the host.
+            Kind::Exec | Kind::Ping | Kind::Shell | Kind::Stdin => {
+                unreachable!("direction is enforced by the transport")
+            }
         }
     }
+}
+
+/// Attaches an interactive shell: sends `Shell`, then forwards `stdin` as
+/// `Stdin` frames (an empty frame at end-of-input) while relaying the
+/// guest's output to `on_output`, and returns the exit code the peer
+/// reported.
+///
+/// `stdin` is moved to a forwarder thread because the read side of the
+/// connection blocks: one handle cannot both block in `receive` and read
+/// the terminal. The forwarder writes through a dup of the same stream,
+/// which is safe — both handles point at one ordered byte stream.
+#[cfg(unix)]
+pub fn shell<S, R>(
+    connection: &mut Connection<S>,
+    mut stdin: R,
+    on_output: &mut dyn FnMut(Kind, &[u8]),
+) -> Result<i32, RemoteError>
+where
+    S: Read + Write + std::os::fd::AsFd,
+    R: Read + Send + 'static,
+{
+    connection.send(Kind::Shell, &[])?;
+    // rustix owns the fd handling, so this dup needs no unsafe. The File
+    // takes ownership of the dup, so the forwarder's handle closes with it.
+    let writer_fd = rustix::io::dup(connection.stream().as_fd())
+        .map_err(|error| RemoteError::Transport(TransportError::Io(std::io::Error::from(error))))?;
+    let mut writer = Connection::new(std::fs::File::from(writer_fd), crate::transport::Side::Host);
+    let forwarder = std::thread::spawn(move || {
+        let mut buf = vec![0u8; crate::agent::CHUNK];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => {
+                    // End of host input: the empty frame is the EOF marker.
+                    let _ = writer.send(Kind::Stdin, &[]);
+                    return;
+                }
+                Ok(n) => {
+                    if writer.send(Kind::Stdin, &buf[..n]).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    let _ = writer.send(Kind::Stdin, &[]);
+                    return;
+                }
+            }
+        }
+    });
+
+    let result = loop {
+        let Message { kind, body } = connection.receive()?;
+        match kind {
+            Kind::Stdout | Kind::Stderr => {
+                on_output(kind, body.for_diagnostics_only());
+            }
+            Kind::Exited => {
+                let exited = Exited::validate(&body)
+                    .map_err(|error| RemoteError::Transport(TransportError::Protocol(error)))?;
+                break Ok(exited.code);
+            }
+            Kind::Pong => {}
+            Kind::Exec | Kind::Ping | Kind::Shell | Kind::Stdin => {
+                unreachable!("direction is enforced by the transport")
+            }
+        }
+    };
+    // The forwarder is NOT joined: it may be blocked reading the terminal,
+    // and the shell having exited does not make a human's stdin EOF. The
+    // thread holds only a dup of the socket; when this process exits the fd
+    // closes and the peer sees end-of-stream. In tests the stdin pipe EOFs
+    // and the thread exits on its own.
+    drop(forwarder);
+    result
 }
 
 #[cfg(test)]
@@ -149,5 +225,53 @@ mod tests {
             matches!(result, Err(RemoteError::Transport(_))),
             "{result:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+    use crate::protocol::Exited;
+    use crate::transport::Side;
+    use std::os::unix::net::UnixStream;
+
+    /// A peer that echoes every Stdin frame back as Stdout and exits with a
+    /// fixed code once it sees the empty (EOF) frame — the shape of the
+    /// supervisor's shell relay.
+    #[test]
+    fn shell_streams_stdin_and_returns_the_peers_exit_code() {
+        let (host_end, peer_end) = UnixStream::pair().expect("pair");
+        let peer = std::thread::spawn(move || {
+            let mut conn = Connection::new(peer_end, Side::Agent);
+            let first = conn.receive().expect("shell frame");
+            assert_eq!(first.kind, Kind::Shell);
+            loop {
+                let message = conn.receive().expect("frame");
+                match message.kind {
+                    Kind::Stdin => {
+                        let bytes = message.body.for_diagnostics_only();
+                        if bytes.is_empty() {
+                            break; // EOF marker
+                        }
+                        conn.send(Kind::Stdout, bytes).expect("echo");
+                    }
+                    _ => panic!("unexpected kind {}", message.kind),
+                }
+            }
+            conn.send(Kind::Exited, &Exited { code: 5 }.encode())
+                .expect("exited");
+        });
+        let mut host = Connection::new(host_end, Side::Host);
+        let input = std::io::Cursor::new(b"hello\nworld\n".to_vec());
+        let mut echoed = Vec::new();
+        let code = shell(&mut host, input, &mut |kind, bytes| {
+            if kind == Kind::Stdout {
+                echoed.extend_from_slice(bytes);
+            }
+        })
+        .expect("shell runs");
+        assert_eq!(code, 5);
+        assert_eq!(echoed, b"hello\nworld\n");
+        peer.join().expect("peer thread");
     }
 }

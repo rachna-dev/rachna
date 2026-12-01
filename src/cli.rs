@@ -1146,10 +1146,12 @@ USAGE
 
 ENVIRONMENT
   init [--template <url>]   write a starting rachna.nix
-  start [--accept]          start or resume. Shows what rachna.nix permits
-                            every time; asks for `a` when the grants are
-                            new or wider. --accept is for CI only — at a
-                            terminal it is ignored and you press `a`
+  start [--accept]          start or resume, then at a terminal drop you
+                            into the guest shell (exit leaves it running;
+                            `rachna stop` stops it). Shows what rachna.nix
+                            permits every time; asks for `a` when the
+                            grants are new or wider. --accept is for CI
+                            only — at a terminal it is ignored, you press `a`
   stop                      stop the environment, discarding its state
   suspend [name]            write the guest's memory to disk and stop
   resume [name]             bring a suspended environment back

@@ -82,7 +82,7 @@ serde_json = { version = "1.0.154", features = ["raw_value"] }
 # property is only reachable through a real pty. The first version shelled
 # out to python3, which does not exist in the devenv shell where tests run,
 # so it skipped silently forever.
-rustix = { version = "1", features = ["process", "termios", "pty"] }
+rustix = { version = "1", features = ["process", "termios", "pty", "net"] }
 # For the BPF ioctls that bind a /dev/bpf fd to the external interface — the
 # WAN side of the network broker (02 §7). rustix deliberately does not wrap
 # BPF device ioctls, and there is no safe std path to one, so this is the one
@@ -175,6 +175,12 @@ todo = "warn"
 # The "I'll just convert this integer" class of bug.
 cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
+
+[workspace]
+# The root package plus the ONE sanctioned guest-side crate (AGENTS.md:
+# the guest binary must never link host control code and needs `unsafe`
+# for vsock/pty syscalls). Everything else stays a module of the root.
+members = [".", "guest/agent"]
 
 [profile.release]
 # A shim binary is spawned per editor tool invocation, so startup cost matters

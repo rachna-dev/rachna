@@ -263,9 +263,12 @@ pub struct Guest {
     /// api-server thread, so it holds only the fd (Send+Sync), not the
     /// connection object.
     agent: Arc<Mutex<Option<std::os::unix::io::OwnedFd>>>,
-    /// Keeps the vsock connection object alive; it OWNS the fd the agent
-    /// slot above dups. Main-thread only, so it is not in the Arc.
+    /// Same shape as `agent`, for the shell vsock port.
+    shell: Arc<Mutex<Option<std::os::unix::io::OwnedFd>>>,
+    /// Keeps the vsock connection objects alive; they OWN the fds the slots
+    /// above dup. Main-thread only, so they are not in the Arcs.
     _agent_connection: Option<Retained<VZVirtioSocketConnection>>,
+    _shell_connection: Option<Retained<VZVirtioSocketConnection>>,
 }
 
 /// The vsock port the guest's agent listens on.
@@ -273,6 +276,10 @@ pub struct Guest {
 /// Host-chosen, per `01` §2.5: the guest never picks the address it is
 /// reached at, the host connects to this port.
 pub const AGENT_VSOCK_PORT: u32 = 42424;
+/// The vsock port the guest's interactive shell listens on (`rachna start`
+/// attaches here). Separate from the agent port so exec and shell never
+/// share a stream.
+pub const SHELL_VSOCK_PORT: u32 = 42425;
 
 impl std::fmt::Debug for Guest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -627,7 +634,9 @@ impl Guest {
                 #[cfg(unix)]
                 _network_fd,
                 agent: Arc::new(Mutex::new(None)),
+                shell: Arc::new(Mutex::new(None)),
                 _agent_connection: None,
+                _shell_connection: None,
             })
         }
     }
@@ -649,6 +658,81 @@ impl Guest {
     /// an image without `rachna-agent` looks like, so the message says
     /// that rather than reporting a bare timeout.
     pub fn connect_agent(&mut self) -> Result<(), VmError> {
+        let (connection, fd) = self.connect_port(AGENT_VSOCK_PORT)?;
+        self._agent_connection = Some(connection);
+        if let Ok(mut slot) = self.agent.lock() {
+            *slot = Some(fd);
+        }
+        Ok(())
+    }
+
+    /// Connects to the guest's interactive shell on [`SHELL_VSOCK_PORT`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::connect_agent`]: [`VmError::Invalid`] when the guest
+    /// does not answer, which is what an image without the shell listener
+    /// looks like.
+    pub fn connect_shell(&mut self) -> Result<(), VmError> {
+        let (connection, fd) = self.connect_port(SHELL_VSOCK_PORT)?;
+        self._shell_connection = Some(connection);
+        if let Ok(mut slot) = self.shell.lock() {
+            *slot = Some(fd);
+        }
+        Ok(())
+    }
+
+    /// A connector for the api server's shell relay: a fresh shell-fd dup
+    /// per call.
+    #[must_use]
+    pub fn shell_connector(
+        &self,
+    ) -> std::sync::Arc<dyn Fn() -> Option<std::os::unix::io::OwnedFd> + Send + Sync> {
+        let slot = self.shell.clone();
+        std::sync::Arc::new(move || slot.lock().ok()?.as_ref()?.try_clone().ok())
+    }
+
+    /// Connects to a vsock port in the guest, retrying while the guest is
+    /// still booting: the VM reports Running before its init has started
+    /// the listener, so a refused connect on the first attempt is
+    /// indistinguishable from a missing one. 30s covers a cold boot.
+    fn connect_port(
+        &mut self,
+        port: u32,
+    ) -> Result<
+        (
+            Retained<VZVirtioSocketConnection>,
+            std::os::unix::io::OwnedFd,
+        ),
+        VmError,
+    > {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut last = None;
+        while std::time::Instant::now() < deadline {
+            match self.try_connect_port(port) {
+                Ok(pair) => return Ok(pair),
+                Err(error) => {
+                    last = Some(error);
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+        Err(last.unwrap_or(VmError::Invalid(format!(
+            "the guest did not answer on vsock port {port}"
+        ))))
+    }
+
+    /// One connect attempt to a vsock port in the guest.
+    fn try_connect_port(
+        &mut self,
+        port: u32,
+    ) -> Result<
+        (
+            Retained<VZVirtioSocketConnection>,
+            std::os::unix::io::OwnedFd,
+        ),
+        VmError,
+    > {
         // The completion carries a `Retained` (not Send) plus the dup'd fd;
         // only the raw pointer and the fd cross the channel, and the
         // connection is rebuilt with `from_raw` on this thread, where it is
@@ -706,7 +790,7 @@ impl Guest {
             };
             // SAFETY: as above; the framework copies the block.
             unsafe {
-                device.connectToPort_completionHandler(AGENT_VSOCK_PORT, &block);
+                device.connectToPort_completionHandler(port, &block);
             }
         });
         // Wait OUTSIDE on_queue: the completion is delivered on the VM's own
@@ -717,28 +801,23 @@ impl Guest {
                 // SAFETY: the block retained the connection and handed the
                 // pointer over exactly once; rebuilding it here transfers
                 // that retain to the main thread, where it is stored so the
-                // fd the agent slot dups stays owned.
+                // fd the slot above dups stays owned.
                 let Some(connection) =
                     (unsafe { Retained::from_raw(ptr as *mut VZVirtioSocketConnection) })
                 else {
                     return Err(VmError::Invalid(
-                        "the guest agent connection could not be recovered".to_owned(),
+                        "the guest vsock connection could not be recovered".to_owned(),
                     ));
                 };
                 // SAFETY: the block dup'd a live fd and handed it over exactly
                 // once; the raw fd is now owned here.
                 let fd = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(dup) };
-                self._agent_connection = Some(connection);
-                if let Ok(mut slot) = self.agent.lock() {
-                    *slot = Some(fd);
-                }
-                Ok(())
+                Ok((connection, fd))
             }
-            Ok(_) | Err(_) => Err(VmError::Invalid(
-                "the guest agent did not answer on the vsock port — the image \
-                 may not ship rachna-agent yet"
-                    .to_owned(),
-            )),
+            Ok(_) | Err(_) => Err(VmError::Invalid(format!(
+                "the guest did not answer on vsock port {port} — the image may \
+                 not expose it yet"
+            ))),
         }
     }
 

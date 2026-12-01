@@ -34,6 +34,11 @@ export PATH
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev 2>/dev/null
+# devpts is NOT part of devtmpfs: without it there is no /dev/ptmx and
+# openpty() fails — which is exactly how the interactive shell listener
+# (a pty per vsock connection) died silently on its first connection.
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts 2>/dev/null || echo "RACHNA-DEVPTS-FAILED: no ptys, the interactive shell will not work"
 mount -t tmpfs tmpfs /tmp
 mount -t tmpfs tmpfs /run
 hostname rachna 2>/dev/null || true
@@ -397,6 +402,26 @@ if [ -f /etc/rachna-variables ]; then
     export "$name=$value"
     echo "RACHNA-ENV: $name"
   done < /etc/rachna-variables
+fi
+
+# THE GUEST AGENT: vsock listeners for `rachna exec` (port 42424, framed
+# protocol) and the interactive shell `rachna start` attaches to (port
+# 42425, a pty per connection). The guest LISTENS on fixed host-chosen
+# ports and never dials out — the untrusted side does not pick addresses
+# (`01` §2.5). Started AFTER the env export above so the shell inherits
+# the project's variables.
+#
+# insmod order matters: the vsock core before the virtio transport, and
+# busybox insmod needs the DECOMPRESSED .ko (the image build runs xz -d).
+MODBASE="/lib/modules/$(uname -r)/kernel/net/vmw_vsock"
+for mod in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
+  insmod "$MODBASE/$mod.ko" 2>/dev/null || true
+done
+if [ -c /dev/vsock ]; then
+  @GUEST_AGENT@/bin/rachna-guest-agent all >/data/guest-agent.log 2>&1 &
+  echo "RACHNA-AGENT-PID: $!"
+else
+  echo "RACHNA-AGENT-ABSENT: /dev/vsock missing — exec and the interactive shell will not connect"
 fi
 
 entrypoint=""

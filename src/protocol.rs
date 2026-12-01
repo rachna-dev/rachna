@@ -151,17 +151,27 @@ pub enum Kind {
     Ping,
     /// Agent → host: yes.
     Pong,
+    /// Host → agent: attach an interactive shell. The body is empty; the
+    /// session that follows is `Stdin` frames in, `Stdout`/`Stderr`/`Exited`
+    /// out, exactly like `Exec` except the command's stdin stays open.
+    Shell,
+    /// Host → agent: raw bytes for the running command's stdin. An EMPTY
+    /// body is end-of-input (the host's stdin closed), not a zero-length
+    /// write.
+    Stdin,
 }
 
 impl Kind {
     /// Every kind, for exhaustive tests.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Exec,
         Self::Stdout,
         Self::Stderr,
         Self::Exited,
         Self::Ping,
         Self::Pong,
+        Self::Shell,
+        Self::Stdin,
     ];
 
     /// The wire number.
@@ -174,6 +184,8 @@ impl Kind {
             Self::Exited => 4,
             Self::Ping => 5,
             Self::Pong => 6,
+            Self::Shell => 7,
+            Self::Stdin => 8,
         }
     }
 
@@ -191,6 +203,8 @@ impl Kind {
             4 => Some(Self::Exited),
             5 => Some(Self::Ping),
             6 => Some(Self::Pong),
+            7 => Some(Self::Shell),
+            8 => Some(Self::Stdin),
             _ => None,
         }
     }
@@ -212,7 +226,7 @@ impl Kind {
     /// Whether this kind may legitimately arrive *at* the agent.
     #[must_use]
     pub const fn is_from_host(self) -> bool {
-        matches!(self, Self::Exec | Self::Ping)
+        matches!(self, Self::Exec | Self::Ping | Self::Shell | Self::Stdin)
     }
 
     /// The name used in logs.
@@ -225,6 +239,8 @@ impl Kind {
             Self::Exited => "exited",
             Self::Ping => "ping",
             Self::Pong => "pong",
+            Self::Shell => "shell",
+            Self::Stdin => "stdin",
         }
     }
 }

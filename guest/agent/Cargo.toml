@@ -1,0 +1,25 @@
+# The guest-side agent — the ONE sanctioned second crate (AGENTS.md "One
+# crate until something forces otherwise": the guest binary is the forcing
+# case, because it must never link host control code and it needs `unsafe`
+# for the vsock/pty/fork syscalls the host crate denies).
+#
+# It links only the protocol/agent modules of the `rachna` lib (shared wire
+# format — one owner), never the host backend: the `cfg(target_os)`
+# dependencies of the lib do not build on Linux.
+[package]
+name = "rachna-guest-agent"
+description = "In-guest agent: interactive shell + exec over virtio-vsock. Never runs on the host."
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+rachna = { path = "../.." }
+libc = "0.2"
+rustix = { version = "1", features = ["event"] }
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"

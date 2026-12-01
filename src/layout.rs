@@ -237,6 +237,18 @@ impl ProjectPaths {
         self.runtime_dir().join("api.sock")
     }
 
+    /// Written by the supervisor when the guest agent channel (vsock
+    /// 42424) is connected; `start` waits for it so an `exec`/attach right
+    /// after "started" does not race the connect.
+    pub fn agent_ready(&self) -> PathBuf {
+        self.runtime_dir().join("agent.ready")
+    }
+
+    /// Same for the interactive shell channel (vsock 42425).
+    pub fn shell_ready(&self) -> PathBuf {
+        self.runtime_dir().join("shell.ready")
+    }
+
     /// The serial console log.
     ///
     /// A file rather than a pty: `05` §4.3 measured that `console=ttyS0` with

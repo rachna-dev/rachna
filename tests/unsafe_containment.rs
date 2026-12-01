@@ -20,8 +20,10 @@
 
 use std::path::{Path, PathBuf};
 
-/// The ONE file permitted to allow `unsafe`.
-const CONTAINMENT: &str = "src/backend/macos_vm.rs";
+/// The files permitted to allow `unsafe`: the VZ binding, and the ONE
+/// sanctioned guest-side crate (AGENTS.md names the guest binary as the
+/// legitimate split — vsock/pty/fork are raw syscalls the host crate denies).
+const ALLOWED: &[&str] = &["src/backend/macos_vm.rs", "guest/agent/src/main.rs"];
 
 /// Whether this source lifts the crate-level `deny(unsafe_code)`.
 ///
@@ -59,6 +61,7 @@ fn only_one_module_allows_unsafe() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     rust_files(&root.join("src"), &mut files);
+    rust_files(&root.join("guest"), &mut files);
     assert!(!files.is_empty(), "found no Rust sources to audit");
 
     let mut allowed = Vec::new();
@@ -87,12 +90,13 @@ fn only_one_module_allows_unsafe() {
     }
     allowed.sort();
 
+    let mut expected: Vec<String> = ALLOWED.iter().map(|s| s.to_string()).collect();
+    expected.sort();
     assert_eq!(
-        allowed,
-        vec![CONTAINMENT.to_owned()],
-        "`unsafe` must be allowed in exactly one module. If a new one needs \
-         it, that is a decision to take deliberately — not by editing this \
-         list to match the code"
+        allowed, expected,
+        "`unsafe` must be allowed in exactly the sanctioned modules. If a new \
+         one needs it, that is a decision to take deliberately — not by \
+         editing this list to match the code"
     );
 }
 
@@ -105,6 +109,7 @@ fn the_containment_module_is_the_only_place_unsafe_appears() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     rust_files(&root.join("src"), &mut files);
+    rust_files(&root.join("guest"), &mut files);
 
     for file in &files {
         let relative = file
@@ -112,7 +117,7 @@ fn the_containment_module_is_the_only_place_unsafe_appears() {
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
-        if relative == CONTAINMENT {
+        if ALLOWED.contains(&relative.as_str()) {
             continue;
         }
         let text = std::fs::read_to_string(file).expect("a readable source file");
@@ -120,7 +125,7 @@ fn the_containment_module_is_the_only_place_unsafe_appears() {
             let code = line.split("//").next().unwrap_or("");
             assert!(
                 !code.contains("unsafe "),
-                "{relative}:{} uses `unsafe` outside {CONTAINMENT}: {}",
+                "{relative}:{} uses `unsafe` outside the sanctioned modules: {}",
                 number + 1,
                 line.trim()
             );
@@ -134,15 +139,16 @@ fn the_containment_module_actually_contains_the_unsafe() {
     // above pass trivially the moment the VZ backend is deleted — a green
     // suite proving only that nothing uses unsafe because nothing is there.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let module = root.join(CONTAINMENT);
-    let text = std::fs::read_to_string(&module)
-        .unwrap_or_else(|error| panic!("{CONTAINMENT} must exist: {error}"));
-    assert!(
-        lifts_the_deny(&text),
-        "{CONTAINMENT} does not allow unsafe, so the containment tests are vacuous"
-    );
-    assert!(
-        text.contains("unsafe {") || text.contains("unsafe fn"),
-        "{CONTAINMENT} allows unsafe but uses none, so nothing is contained"
-    );
+    for module in ALLOWED {
+        let text = std::fs::read_to_string(root.join(module))
+            .unwrap_or_else(|error| panic!("{module} must exist: {error}"));
+        assert!(
+            lifts_the_deny(&text),
+            "{module} does not allow unsafe, so the containment tests are vacuous"
+        );
+        assert!(
+            text.contains("unsafe {") || text.contains("unsafe fn"),
+            "{module} allows unsafe but uses none, so nothing is contained"
+        );
+    }
 }
