@@ -62,7 +62,22 @@ pub fn serve_api(
     use crate::protocol::{Exited, Kind};
     use crate::transport::{Connection, Message, Side};
 
-    let listener = std::os::unix::net::UnixListener::bind(socket)?;
+    // A stale socket FILE (left by a supervisor that was killed) makes
+    // bind fail with EADDRINUSE even though nobody is listening. Probe:
+    // if nothing answers a connect, the file is stale — remove and rebind.
+    // If something answers, a live supervisor owns the socket and this one
+    // must not steal the path.
+    let listener = match std::os::unix::net::UnixListener::bind(socket) {
+        Ok(listener) => listener,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AddrInUse
+                && std::os::unix::net::UnixStream::connect(socket).is_err() =>
+        {
+            let _ = std::fs::remove_file(socket);
+            std::os::unix::net::UnixListener::bind(socket)?
+        }
+        Err(error) => return Err(error),
+    };
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let agent_fd = agent_fd.clone();

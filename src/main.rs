@@ -1211,6 +1211,37 @@ mod commands {
         let suspend = rachna::supervise::suspend_request(&paths);
         let resume = rachna::supervise::resume_request(&paths);
 
+        // TERMINAL CLOSE = VM SHUTS DOWN, gracefully. The supervisor is in
+        // the starting terminal's process group, so closing that terminal
+        // sends SIGHUP to it; `stop`'s escalation sends SIGTERM. Both are
+        // turned into the same shutdown request `stop` writes, which the
+        // hold loop below honours within HOLD_TURN — the guest's init
+        // unmounts and syncs instead of the process dying mid-write.
+        // (Default SIGHUP would terminate this process instantly: the VM
+        // lives inside it, so that is a power cut.)
+        {
+            use signal_hook::{
+                consts::{SIGHUP, SIGTERM},
+                iterator::Signals,
+            };
+            let mut signals = match Signals::new([SIGHUP, SIGTERM]) {
+                Ok(signals) => signals,
+                Err(error) => {
+                    eprintln!("rachna: cannot watch for hangup: {error}");
+                    return ExitCode::from(FAILED);
+                }
+            };
+            let request_for_signal = request.clone();
+            std::thread::spawn(move || {
+                for signal in signals.forever() {
+                    let _ = std::fs::write(
+                        &request_for_signal,
+                        format!("signal {signal}\n").as_bytes(),
+                    );
+                }
+            });
+        }
+
         // THE SUPERVISOR OUTLIVES A SUSPEND, and that is the whole design
         // rather than a refinement. `02` §6.11 measured that a REBUILT
         // configuration cannot restore — only the object that saved can —

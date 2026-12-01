@@ -77,6 +77,13 @@ serde_json = { version = "1.0.154", features = ["raw_value"] }
 #                     adds `bitflags`/`errno`/`libc`, all three already in
 #                     the tree via rusqlite.
 [target.'cfg(unix)'.dependencies]
+# SIGHUP/SIGTERM handling for the supervisor: closing the terminal that
+# ran `rachna start` must shut the VM down GRACEFULLY (through the guest's
+# init), not power-cut it — a signal-killed supervisor left the state
+# volume with `EXT4-fs error` on next boot (measured, see run::stop).
+# signal-hook is the safe wrapper; the host crate denies `unsafe`, and
+# sigaction via libc would need it.
+signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 # `pty` is for ONE test: `00` §3.10c's `--accept` must do nothing at a
 # terminal, and `interactive` comes from `stdin().is_terminal()` — so the
 # property is only reachable through a real pty. The first version shelled

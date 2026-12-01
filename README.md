@@ -39,7 +39,11 @@ started
 ```
 
 In another tab, while it runs: `rachna exec "npm test"` runs a command inside
-the same running VM and streams its output.
+the same running VM and streams its output, and a second `rachna start` in the
+same directory just attaches another shell to it. Each directory with a
+`rachna.nix` is its own VM. Closing the terminal that started it shuts the VM
+down gracefully. Inside the VM you are root — the VM is the boundary; the host
+stays deny-by-default.
 
 You press `a`. There is no flag that skips this at a terminal — `--accept` exists
 for CI and does nothing when stdin is a TTY, deliberately: a flag that worked
