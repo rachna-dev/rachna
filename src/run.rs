@@ -216,15 +216,23 @@ pub fn evaluate_both(context: &Context) -> Result<(Policy, crate::exec::ExecSpec
     let output = command.output().map_err(|error| StartError::Evaluation {
         stderr: format!("could not run `nix`: {error}"),
     })?;
+    let json = evaluation_output(&output)?;
+    config::parse_both(&json, context.capabilities.clone())
+        .map_err(|errors| StartError::Config { errors })
+}
+
+/// Interprets the `nix eval` output.
+///
+/// Extracted from [`evaluate_both`] so the success check is testable
+/// without running nix: a mutant flipping `!success` would otherwise only
+/// be catchable by an integration test that has nix on PATH.
+fn evaluation_output(output: &std::process::Output) -> Result<String, StartError> {
     if !output.status.success() {
         return Err(StartError::Evaluation {
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         });
     }
-
-    let json = String::from_utf8_lossy(&output.stdout).into_owned();
-    config::parse_both(&json, context.capabilities.clone())
-        .map_err(|errors| StartError::Config { errors })
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Everything between a policy and a launch, with no side effects.
@@ -746,13 +754,13 @@ pub fn stop(context: &Context) -> Result<supervise::StopReport, supervise::State
     // boot. The request file lets the supervisor shut the guest down
     // through its init, and the signal below is still the guarantee that
     // `stop` stops things.
-    if !running.is_empty() {
+    if has_running(&running) {
         let paths = context.paths();
         let request = supervise::shutdown_request(&paths);
         if std::fs::write(&request, b"stop\n").is_ok() {
-            let deadline = std::time::Instant::now() + GRACEFUL_STOP;
-            while std::time::Instant::now() < deadline {
-                if already_running(context).map(|now| now.is_empty()) == Ok(true) {
+            let deadline = stop_deadline(std::time::Instant::now());
+            while within_deadline(std::time::Instant::now(), deadline) {
+                if graceful_exit_seen(&already_running(context)) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
@@ -776,8 +784,8 @@ pub fn stop(context: &Context) -> Result<supervise::StopReport, supervise::State
             .stopped
             .iter()
             .chain(report.survived.iter().map(|(process, _)| process))
-            .any(|already| already.pid == process.pid);
-        if !signalled && !supervise::is_running(process.pid) {
+            .any(|already| same_process(already, process));
+        if deserves_credit(signalled, supervise::is_running(process.pid)) {
             report.stopped.push(process.clone());
         }
     }
@@ -787,6 +795,40 @@ pub fn stop(context: &Context) -> Result<supervise::StopReport, supervise::State
         let _ = std::fs::remove_file(supervise::state_file(&context.paths()));
     }
     Ok(report)
+}
+
+// The small decisions of `stop`, extracted as pure functions so mutation
+// testing can pin each comparison: a `!`, `<` or `==` flipped inside the
+// polling loop is otherwise only reachable through real timing.
+
+/// Whether there is anything to stop at all.
+fn has_running(running: &supervise::Running) -> bool {
+    !running.is_empty()
+}
+
+/// The graceful-stop deadline.
+fn stop_deadline(now: std::time::Instant) -> std::time::Instant {
+    now + GRACEFUL_STOP
+}
+
+/// The poll-loop condition.
+fn within_deadline(now: std::time::Instant, deadline: std::time::Instant) -> bool {
+    now < deadline
+}
+
+/// Whether the re-read says every recorded process has exited.
+fn graceful_exit_seen(result: &Result<supervise::Running, supervise::StateError>) -> bool {
+    matches!(result, Ok(running) if running.is_empty())
+}
+
+/// Whether two records name the same process.
+fn same_process(a: &supervise::Supervised, b: &supervise::Supervised) -> bool {
+    a.pid == b.pid
+}
+
+/// Whether a process that exited on its own should be counted as stopped.
+fn deserves_credit(signalled: bool, still_running: bool) -> bool {
+    !signalled && !still_running
 }
 
 #[cfg(test)]
@@ -1622,6 +1664,110 @@ mod tests {
     }
 
     // ---- launching and stopping for real -------------------------------
+
+    #[test]
+    #[test]
+    fn config_file_is_the_project_dirs_rachna_nix() {
+        // A Default (empty) path would make every evaluate look for a
+        // nonexistent file and report the wrong thing.
+        let context = context("cfg");
+        assert_eq!(
+            context.config_file(),
+            context.project_dir.join("rachna.nix")
+        );
+    }
+
+    #[test]
+    fn the_stop_decisions_are_pinned() {
+        // Each helper exists so a flipped `!`, `<`, `==` or `&&` in the
+        // polling/credit logic is caught here, deterministically, instead of
+        // only through real process timing.
+        let empty = supervise::Running {
+            processes: vec![],
+            transient: vec![],
+        };
+        let one = supervise::Running {
+            processes: vec![supervise::Supervised {
+                role: supervise::Role::Hypervisor,
+                pid: 42,
+            }],
+            transient: vec![],
+        };
+        assert!(!has_running(&empty));
+        assert!(has_running(&one));
+
+        let now = std::time::Instant::now();
+        let deadline = stop_deadline(now);
+        assert!(deadline > now, "the deadline must be in the future");
+        assert!(within_deadline(now, deadline));
+        assert!(
+            !within_deadline(deadline, deadline),
+            "the deadline itself is past"
+        );
+
+        assert!(graceful_exit_seen(&Ok(empty.clone())));
+        assert!(
+            !graceful_exit_seen(&Ok(one.clone())),
+            "still running is not an exit"
+        );
+        assert!(
+            !graceful_exit_seen(&Err(supervise::StateError {
+                line: 1,
+                text: "garbage".to_owned(),
+            })),
+            "a read error must not count as exited"
+        );
+
+        let a = supervise::Supervised {
+            role: supervise::Role::Hypervisor,
+            pid: 42,
+        };
+        let b = supervise::Supervised {
+            role: supervise::Role::Supervisor,
+            pid: 42,
+        };
+        let c = supervise::Supervised {
+            role: supervise::Role::Hypervisor,
+            pid: 43,
+        };
+        assert!(
+            same_process(&a, &b),
+            "same pid is the same process, whatever the role"
+        );
+        assert!(!same_process(&a, &c));
+
+        assert!(deserves_credit(false, false));
+        assert!(
+            !deserves_credit(true, false),
+            "already signalled needs no credit"
+        );
+        assert!(
+            !deserves_credit(false, true),
+            "still running is not stopped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evaluation_output_accepts_only_successful_runs() {
+        use std::os::unix::process::ExitStatusExt;
+        let ok = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"{}".to_vec(),
+            stderr: vec![],
+        };
+        assert_eq!(evaluation_output(&ok).expect("success"), "{}");
+        let failed = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: vec![],
+            stderr: b"boom".to_vec(),
+        };
+        let err = evaluation_output(&failed).expect_err("a failed eval must error");
+        assert!(
+            matches!(&err, StartError::Evaluation { stderr } if stderr.contains("boom")),
+            "{err:?}"
+        );
+    }
 
     #[test]
     fn launching_records_what_is_running_and_stopping_clears_it() {

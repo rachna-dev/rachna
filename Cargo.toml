@@ -83,6 +83,14 @@ serde_json = { version = "1.0.154", features = ["raw_value"] }
 # out to python3, which does not exist in the devenv shell where tests run,
 # so it skipped silently forever.
 rustix = { version = "1", features = ["process", "termios", "pty"] }
+# For the BPF ioctls that bind a /dev/bpf fd to the external interface — the
+# WAN side of the network broker (02 §7). rustix deliberately does not wrap
+# BPF device ioctls, and there is no safe std path to one, so this is the one
+# place that needs libc directly; it is already in the tree via rustix, so
+# this adds no transitive weight. The calls themselves are confined to
+# src/backend/macos_vm.rs, the single module tests/unsafe_containment.rs
+# permits to lift the unsafe_code deny.
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-virtualization = { version = "0.3.2", features = [
@@ -99,6 +107,14 @@ objc2-virtualization = { version = "0.3.2", features = [
     "VZMultipleDirectoryShare",
     "VZVirtioConsoleDeviceSerialPortConfiguration",
     "VZFileHandleSerialPortAttachment",
+    # Host-mediated networking (03 §1, 02 §7): the guest's network device is
+    # attached to an fd we hold, so every frame crosses the broker and the
+    # allowlist is enforced on the data path.
+    "VZNetworkDeviceConfiguration",
+    "VZNetworkDeviceAttachment",
+    "VZVirtioNetworkDeviceConfiguration",
+    "VZFileHandleNetworkDeviceAttachment",
+    "VZMACAddress",
     "VZFileSerialPortAttachment",
     "VZVirtioEntropyDeviceConfiguration",
     "VZVirtioTraditionalMemoryBalloonDeviceConfiguration",

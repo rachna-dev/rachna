@@ -449,4 +449,49 @@ proptest! {
     fn no_profile_forbids_network(profile in profile()) {
         prop_assert!(!profile.forbids(Category::Network));
     }
+
+    /// `parse_frame` never panics, on any bytes at all.
+    ///
+    /// The broker reads frames off a file descriptor the guest ultimately
+    /// controls, so "malformed input panics" is a remote DoS, not a style
+    /// issue.
+    #[test]
+    fn parse_frame_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..80)) {
+        let frame = rachna::net::parse_frame(&bytes);
+        // A parsed IPv4 frame's addresses are exactly the header bytes.
+        if let rachna::net::Frame::Ipv4(ip) = &frame {
+            if bytes.len() >= 34 {
+                prop_assert_eq!(ip.src.octets(), [bytes[26], bytes[27], bytes[28], bytes[29]]);
+                prop_assert_eq!(ip.dst.octets(), [bytes[30], bytes[31], bytes[32], bytes[33]]);
+            }
+        }
+    }
+
+    /// `decide_frame` never panics and a relay always carries an allow.
+    ///
+    /// The verdict's decision must agree with the verdict: relaying a denied
+    /// packet would be the enforcement bug the whole module exists to prevent.
+    #[test]
+    fn a_relay_verdict_always_carries_an_allow(
+        bytes in proptest::collection::vec(any::<u8>(), 14..120),
+        tier in tier(),
+        grants in prop::collection::vec(grant(), 0..6),
+    ) {
+        let frame = rachna::net::parse_frame(&bytes);
+        let policy = Policy {
+            tier,
+            profile: Profile::Development,
+            grants,
+            resources: rachna::resources::Resources::default(),
+            capabilities: Capabilities::all(),
+        };
+        let names = rachna::net::NameTable::default();
+        let verdict = rachna::net::decide_frame(&policy, &names, &frame);
+        if let rachna::net::Verdict::Relay { decision, .. } = &verdict {
+            prop_assert!(decision.is_allowed(), "relayed a denied packet: {verdict:?}");
+        }
+        if let rachna::net::Verdict::Drop { decision } = &verdict {
+            prop_assert!(!decision.is_allowed(), "dropped an allowed packet: {verdict:?}");
+        }
+    }
 }

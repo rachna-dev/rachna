@@ -81,6 +81,12 @@ jobs:
   mutants:
     name: mutation testing (a surviving mutant fails the build)
     runs-on: ubuntu-latest
+    # The diff-scoped run is minutes, not hours — but a push that touches a
+    # lot of code can still run past the 6 h job default, and a job killed
+    # at that limit reads as "ran forever, then failed" rather than as a
+    # timeout. 180 min fails fast and says so; the nightly mutants-full
+    # sweep is what covers the whole crate regardless.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
@@ -119,6 +125,16 @@ jobs:
       - run: ci/gate.sh mutants
         env:
           RACHNA_MUTANTS_DIFF: /tmp/push.diff
+      # cargo-mutants prints the tally when a run finishes, but a job killed
+      # at timeout-minutes prints nothing — so the survivor lists are echoed
+      # here unconditionally and are always in the job log, with no artifact
+      # download needed.
+      - name: surviving mutants, in the log
+        if: always()
+        run: |
+          for f in mutants.out/missed.txt mutants.out/timeout.txt; do
+            if [ -s "$f" ]; then echo "== $f =="; cat "$f"; fi
+          done
       - name: upload mutants report
         if: always()
         uses: actions/upload-artifact@v4

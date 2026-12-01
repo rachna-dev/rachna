@@ -246,7 +246,7 @@ fn covers(grant: &Grant, request: &Request) -> bool {
 /// `*.example.com` matches `a.example.com` but **not** `example.com` itself:
 /// the wildcard stands for at least one label. Matching the bare domain would
 /// quietly widen every wildcard grant by one host.
-fn host_matches(granted: &str, wanted: &str) -> bool {
+pub fn host_matches(granted: &str, wanted: &str) -> bool {
     granted
         .strip_prefix("*.")
         .map_or(granted == wanted, |suffix| {

@@ -95,14 +95,31 @@ fn run(command: Command) -> ExitCode {
         // Everything below still needs work that has not landed. Naming them
         // individually rather than with a catch-all so adding one is a
         // compile error here, not a silently-missing verb.
-        Command::Doctor
-        | Command::Config { .. }
-        | Command::Audit { .. }
-        | Command::Explain { .. } => {
+        //
+        // Split by WHAT they wait on, because the Edit arm above exists
+        // precisely so a stub does not name the wrong missing piece, and a
+        // single message for all four did exactly that: it blamed the
+        // backend for `audit` and `explain`, which only read the store.
+        Command::Doctor => {
             eprintln!(
-                "rachna: `{}` is not built yet \
-                 the backend is not wired up on this platform yet",
-                verb
+                "rachna: `doctor` is not built yet — it reports what this \
+                 backend can enforce, and the capability probes it would \
+                 read are still being written (01 §2.6)"
+            );
+            ExitCode::from(UNIMPLEMENTED)
+        }
+        Command::Config { .. } => {
+            eprintln!(
+                "rachna: `{verb}` is not built yet — it reads rachna.nix, \
+                 which works; what is missing is the rendering (00 §5.2)"
+            );
+            ExitCode::from(UNIMPLEMENTED)
+        }
+        Command::Audit { .. } | Command::Explain { .. } => {
+            eprintln!(
+                "rachna: `{verb}` is not built yet — it reports what a run \
+                 was denied, and nothing records denials yet because there \
+                 is no broker in the data path (01 §7 step 9)"
             );
             ExitCode::from(UNIMPLEMENTED)
         }
@@ -245,47 +262,18 @@ mod commands {
     /// `enforcement::Outcome::Inconclusive`.
     fn detect_tap() -> tap::Capability {
         if cfg!(target_os = "macos") {
-            // NOT `Present`, which is what this returned and which was a
-            // silent lie.
+            // A REAL probe, not a hardcoded answer. The old `Present` was a
+            // silent lie: `02` §7 measured VZ networking needing no
+            // privileges, but nobody wrote the code, and a project with
+            // `tier = "allowlist"` then "worked" with no interface at all.
             //
-            // The old comment — "`02` §7 measured VZ networking needing no
-            // privileges at all" — is TRUE and the inference from it was
-            // wrong. Nobody then wrote the code. Verified three ways:
-            //
-            //   network features in Cargo.toml:                 0
-            //   'network' anywhere in src/backend/macos_vm.rs:   0
-            //
-            // so there is no `VZNATNetworkDeviceAttachment`, no
-            // `VZVirtioNetworkDeviceConfiguration`, and the objc2 features
-            // that would provide the bindings are not even enabled.
-            //
-            // `Present` means "the host could create a network device" and
-            // was being read as "the guest has one". The consequence,
-            // measured on a real boot: a project with
-            // `tier = "allowlist"` and three allowed hosts STARTED, the
-            // gate printed the grants, the user approved them, and the
-            // guest had no interface at all —
-            //
-            //   error: failed to resolve address for github.com
-            //
-            // which looks like DNS and is an absent device.
-            //
-            // `01` §2.6 is explicit that this is the thing not to do: *"when
-            // a backend cannot enforce a requested policy, Rachna rejects
-            // the config or makes the user explicitly choose a weaker one.
-            // Never silently downgrades."* That rule was already honoured on
-            // Linux — `rachna-netd is not built yet` refuses — and bypassed
-            // here by a hardcoded `Present`.
-            //
-            // `Unknown` is the right variant rather than a new one:
-            // `tap.rs` treats it as a refusal, the same direction as
-            // `enforcement::Outcome::Inconclusive`, and the reason is
-            // carried in the message.
-            return tap::Capability::Unknown {
-                why: "Virtualization.framework networking is not wired up \
-                      yet, so no packet can leave the guest (01 §6.1). \
-                      `tier = \"none\"` works today"
-                    .to_owned(),
+            // Host-mediated networking needs exactly two things, both
+            // probed here: a socketpair for the guest side
+            // (`VZFileHandleNetworkDeviceAttachment`) and a /dev/bpf device
+            // for the WAN side. Both need no privileges on macOS (`02` §7).
+            return match rachna::backend::macos_vm::probe_network() {
+                Ok(()) => tap::Capability::Present,
+                Err(why) => tap::Capability::Unknown { why },
             };
         }
         tap::Capability::Unknown {
@@ -305,9 +293,14 @@ mod commands {
             return ExitCode::from(REFUSED);
         }
         // The secure configuration is the one you get by writing nothing
-        // (`19` §4.5), so the template is deliberately minimal: an empty
-        // allowlist denies all network, and the profile grants only the
-        // workspace.
+        // (`19` §4.5): deleting a line makes the environment stricter, not
+        // looser. The one deliberate exception is the Nix binary cache —
+        // without `cache.nixos.org:443` a guest cannot fetch any package it
+        // was not baked with, and "installs nothing" is a confusing
+        // failure. Packages are still FETCHED ON THE HOST by `rachna
+        // build`; this grant only covers nix commands run inside the
+        // guest.
+        //
         // FLAT, not nested under `isolation`, and the difference is a real
         // gap rather than a style choice.
         //
@@ -328,8 +321,7 @@ mod commands {
         // flattening.
         let template = concat!(
             "# What this environment may do. Nothing here is implied:\n",
-            "# an empty allowlist denies all network, and deleting a line\n",
-            "# makes the environment stricter rather than looser.\n",
+            "# deleting a line makes the environment stricter, not looser.\n",
             "#\n",
             "# NOTE: flat for now. `19` §2.2's `isolation = { … }` nesting\n",
             "# needs the NixOS-style module that does the flattening, which\n",
@@ -344,7 +336,9 @@ mod commands {
             "  # What it is ALLOWED to do.\n",
             "  tier = \"allowlist\";\n",
             "  profile = \"development\";\n",
-            "  network.allow = [ ];\n",
+            "  # The Nix binary cache, so `nix` inside the guest can fetch\n",
+            "  # packages. Remove this line to run fully offline.\n",
+            "  network.allow = [ \"cache.nixos.org:443\" ];\n",
             "}\n",
         );
         match std::fs::write(&file, template) {
@@ -469,6 +463,7 @@ mod commands {
         if let Some(why) = &gate.divergence {
             print!("{why}");
         }
+        print_env_names(&exec);
 
         if let Some(prompt) = &gate.prompt {
             // `--accept` in CI covers the SNAPSHOT divergence too, not just
@@ -483,6 +478,7 @@ mod commands {
                 if let Some(why) = &gate.divergence {
                     print!("{why}");
                 }
+                print_env_names(&exec);
                 println!("  accepted by --accept");
                 return launch_or_supervise(&context, &policy, &exec, supervise, true);
             }
@@ -610,6 +606,46 @@ mod commands {
         launch_approved(context, policy, exec)
     }
 
+    /// The declared `environment.variables` NAMES, as one line of the gate.
+    ///
+    /// Names only: which variables the guest sees is part of what the user
+    /// is approving at the gate, but the values live in `rachna.nix` — the
+    /// file the guest never gets to read (`00` §3.11) — and printing them
+    /// here would put them in scrollback and CI logs.
+    fn print_env_names(exec: &rachna::exec::ExecSpec) {
+        let names = exec.variable_names();
+        if !names.is_empty() {
+            println!("  env       {}  (names only)", names.join(", "));
+        }
+    }
+
+    /// The `.git` tamper check, run at every start and every stop.
+    ///
+    /// The workspace is shared read-write, so the guest can write
+    /// `.git/hooks/*` and `.git/config` — which execute on the HOST at the
+    /// next `git` command. VZ shares whole directories with no per-file
+    /// knobs, so this is manifest-based (devvm's model): report every
+    /// protected file that changed since the last start, then re-base.
+    /// The manifest lives under `~/.rachna`, which the guest cannot read.
+    fn lock_check(context: &run::Context) {
+        let paths = context.paths();
+        let changes = rachna::lock::verify(paths.root(), &context.project_dir);
+        if !changes.is_empty() {
+            eprintln!(
+                "rachna: note — the workspace is shared read-write, and these \
+                 files under .git changed since the last start. If you did \
+                 not change them, the guest did — and .git/hooks and \
+                 .git/config execute on the host at the next git command:"
+            );
+            for change in &changes {
+                eprintln!("  {}", change.describe());
+            }
+        }
+        if let Err(error) = rachna::lock::record(paths.root(), &context.project_dir) {
+            eprintln!("rachna: could not record the .git manifest: {error}");
+        }
+    }
+
     /// Boots the guest for an approved policy.
     ///
     /// Separate from [`start`] because that function's job is the **gate** —
@@ -670,7 +706,7 @@ mod commands {
             }
         };
 
-        let plan = launch_for(
+        let mut plan = launch_for(
             policy,
             &image,
             &paths,
@@ -724,6 +760,11 @@ mod commands {
             );
             return ExitCode::from(FAILED);
         }
+        // THE .git TAMPER CHECK, alongside the exclusion check: same reason
+        // — the share is read-write, so before vouching for it, verify the
+        // protected files under .git against the last recorded manifest.
+        lock_check(context);
+
         let exclusions = paths.exclusions(&context.project_dir);
         for share in &plan.shares {
             match rachna::exclusion::verify(&exclusions, &share.host_path) {
@@ -802,6 +843,31 @@ mod commands {
                 return ExitCode::from(REFUSED);
             }
         };
+
+        // THE NETWORK BROKER, before the guest starts: when the tier permits
+        // network, `plan` carries the host end of the socketpair the guest's
+        // device is attached to, and the broker enforces the policy on every
+        // frame — answering ARP/DHCP/DNS itself and NAT-ing only relayed
+        // flows. `tier = "none"` carries no attachment and spawns nothing.
+        #[cfg(target_os = "macos")]
+        if let Some(net) = plan.network.take() {
+            let host = match net.host_fd.try_clone() {
+                Ok(fd) => std::fs::File::from(fd),
+                Err(_) => {
+                    eprintln!("rachna: cannot dup the network fd; starting without the broker");
+                    return ExitCode::from(FAILED);
+                }
+            };
+            let wan = rachna::backend::macos_vm::bpf_wan("en0").ok();
+            let ip = rachna::net::broker::wan_ip().unwrap_or(std::net::Ipv4Addr::LOCALHOST);
+            let policy = policy.clone();
+            let _ = std::thread::Builder::new()
+                .name("rachna-net-broker".to_owned())
+                .spawn(move || {
+                    let _ = rachna::net::broker::run(host, wan, policy, ip);
+                });
+        }
+
         if let Err(error) = guest.start() {
             eprintln!("rachna: {error}");
             return ExitCode::from(FAILED);
@@ -1732,15 +1798,8 @@ mod commands {
             // the init sources. Not the process environment, because that
             // would mean a variable named like one of `build-guest.sh`'s
             // own (`ARCH`, `OUT`, `ROOT`) silently changing how the image
-            // is assembled.
-            .env(
-                "RACHNA_VARIABLES",
-                exec.variables
-                    .iter()
-                    .map(|(name, value)| format!("{name}={value}"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
+            // is assembled. The format itself is owned by `ExecSpec`.
+            .env("RACHNA_VARIABLES", exec.variables_file_text())
             .env("RACHNA_CLOSURE_KEY", plan.closure_key())
             .status();
         match assembled {
@@ -1852,6 +1911,9 @@ mod commands {
                 return ExitCode::from(FAILED);
             }
         };
+        // Same tamper check as start: stopping is the other moment the
+        // guest's writes to `.git` become visible to the host.
+        lock_check(&context);
         match run::stop(&context) {
             Ok(report) if report.is_clean() => {
                 println!("{report}");

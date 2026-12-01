@@ -177,6 +177,8 @@ pub mod exec;
 pub mod grant;
 pub mod layout;
 pub mod lifecycle;
+pub mod lock;
+pub mod net;
 pub mod policy;
 pub mod summary;
 pub mod supervise;

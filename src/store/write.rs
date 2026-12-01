@@ -182,6 +182,7 @@ pub const fn reason_name(reason: &DenyReason) -> &'static str {
     match reason {
         DenyReason::ProfileForbids { .. } => "ProfileForbids",
         DenyReason::DirectAddressBypass { .. } => "DirectAddressBypass",
+        DenyReason::AddressOutsideTier { .. } => "AddressOutsideTier",
         DenyReason::NoMatchingGrant { .. } => "NoMatchingGrant",
         DenyReason::InsufficientAccess { .. } => "InsufficientAccess",
         DenyReason::ToolRoleForbids { .. } => "ToolRoleForbids",

@@ -43,6 +43,17 @@ hostname rachna 2>/dev/null || true
 # because that is how its processes talk to each other.
 ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
 
+# The network device, when the policy's tier permits one. The host broker
+# answers DHCP, so udhcpc gets the broker's offer. With tier = "none" there
+# is no eth0 at all — deny-by-default is structural (03 §1) — and this
+# block is skipped.
+if ip link show eth0 >/dev/null 2>&1; then
+  udhcpc -i eth0 -q -n -t 10 2>/dev/null || true
+  echo "RACHNA-NET: $(ip -4 addr show eth0 2>/dev/null | grep -o 'inet [0-9.]*' | head -1)"
+else
+  echo "RACHNA-NET: none (tier denies network, eth0 absent)"
+fi
+
 echo "RACHNA-GUEST-ALIVE"
 
 # The state volume. THE guest formats it on first use: an unformatted

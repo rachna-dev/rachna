@@ -296,11 +296,19 @@ fn init_writes_a_config_that_is_valid_and_denies_by_default() {
     assert!(!text.trim().is_empty(), "rachna.nix is empty");
 
     // DENY BY DEFAULT, which is the product's central claim (`00` §1): the
-    // starter config must grant nothing. An `init` that wrote a permissive
-    // config would hand every new project network access nobody asked for.
+    // starter config must grant nothing EXCEPT the Nix binary cache — a
+    // guest that cannot reach cache.nixos.org cannot fetch any package it
+    // was not baked with, and "installs nothing" is a confusing failure.
+    // The assertion is the narrowest possible grant, not "no network": an
+    // `init` that wrote a permissive config would hand every new project
+    // access nobody asked for.
     assert!(
-        text.contains("network.allow = [ ]"),
-        "the starter config must grant no network: {text}"
+        text.contains("network.allow = [ \"cache.nixos.org:443\" ]"),
+        "the starter config must allow only the binary cache: {text}"
+    );
+    assert!(
+        !text.contains("network.allow = [ \"*\"") && !text.contains("tier = \"open\""),
+        "the starter config must not be permissive: {text}"
     );
     assert!(
         text.contains("environment.packages = [ ]"),
@@ -399,7 +407,7 @@ fn every_start_prints_the_access_summary_even_when_approved() {
         &config,
         text.replace("tier = \"allowlist\";", "tier = \"none\";")
             .replace(
-                "network.allow = [ ];",
+                "network.allow = [ \"cache.nixos.org:443\" ];",
                 "network.allow = [ ];\n  filesystem.mounts = [ { source = \"/tmp\"; } ];",
             ),
     )

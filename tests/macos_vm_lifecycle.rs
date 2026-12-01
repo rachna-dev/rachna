@@ -55,7 +55,39 @@ fn launch(kernel: PathBuf, initrd: PathBuf, dir: &std::path::Path) -> Launch {
         shares: Vec::new(),
         console_log: dir.join("console.log"),
         api_socket: dir.join("api.sock"),
+        network: None,
     }
+}
+
+#[test]
+fn a_guest_debugs_to_something_readable() {
+    // The Debug impl exists for supervisor logs; a mutant emptying it
+    // would make every log line about a guest useless. No VM is started —
+    // constructing the configuration is enough — so this needs no fixture.
+    // `Guest::new` validates the entitlement against THIS process, and only
+    // `target/debug/rachna` is signed by the gate — so an unsigned test
+    // binary must skip, printed, exactly like the missing fixture above.
+    let exe = std::env::current_exe().expect("exe");
+    if !rachna::backend::macos::binary_has_entitlement(&exe) {
+        println!(
+            "SKIP a_guest_debugs_to_something_readable: the test binary is not \
+             signed with the virtualization entitlement (sign it with \
+             ci/sign-macos.sh <test-binary> to run this)"
+        );
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("rachna-vm-debug-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let kernel = dir.join("Image");
+    let initrd = dir.join("initramfs.gz");
+    std::fs::write(&kernel, b"k").expect("kernel");
+    std::fs::write(&initrd, b"i").expect("initrd");
+    let plan = launch(kernel, initrd, &dir);
+    let guest = Guest::new(&plan).expect("valid configuration");
+    let text = format!("{guest:?}");
+    assert!(!text.is_empty(), "Guest debugged to nothing");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -277,4 +277,32 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_signed_binary_is_recognised_so_the_check_is_not_a_constant() {
+        // The negative case above passes against a mutant that always
+        // returns false; only a known-signed binary can kill that. Sign a
+        // copy of the test binary with the same entitlements the release
+        // build uses (ci/sign-macos.sh), then ask.
+        let dir = std::env::temp_dir().join(format!("rachna-entitlement-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let signed = dir.join("signed");
+        std::fs::copy(std::env::current_exe().expect("exe"), &signed).expect("copy");
+        let entitlements =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("build/vz.entitlements");
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--entitlements"])
+            .arg(&entitlements)
+            .arg(&signed)
+            .status()
+            .expect("codesign runs");
+        assert!(status.success(), "could not sign the fixture");
+        assert!(
+            binary_has_entitlement(&signed),
+            "a binary signed with the virtualization entitlement was reported as unsigned"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -329,7 +329,46 @@ pub fn launch_for(
         shares,
         console_log: paths.console_log(),
         api_socket: paths.api_socket(),
+        network: network_attachment(policy),
     }
+}
+
+/// The host-mediated network attachment for a policy, if its tier permits
+/// any network at all.
+///
+/// `tier = "none"` gets **no device**, not a filtered one — deny-by-default
+/// is structural (`03` §1). Every other tier gets a device attached to an
+/// fd the broker owns, so each frame crosses `net::decide_frame` (`02` §7:
+/// `VZFileHandleNetworkDeviceAttachment` over a plain socketpair needs no
+/// privileges on macOS).
+///
+/// macOS only for now: on Linux the fd is the tap `rachna-netd` will hand
+/// over (`tap.rs`), which is not built yet, so a networked policy there still
+/// refuses at the capability check rather than attaching something
+/// unenforceable.
+#[cfg(all(unix, target_os = "macos"))]
+fn network_attachment(
+    policy: &Policy,
+) -> Option<std::sync::Arc<crate::backend::linux::NetworkAttachment>> {
+    use std::os::unix::net::UnixDatagram;
+    if !policy.tier.permits_any_network() {
+        return None;
+    }
+    let (guest, host) = UnixDatagram::pair().ok()?;
+    Some(std::sync::Arc::new(
+        crate::backend::linux::NetworkAttachment {
+            guest_fd: guest.into(),
+            host_fd: host.into(),
+        },
+    ))
+}
+
+/// Linux: no attachment yet — see `tap.rs`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn network_attachment(
+    _policy: &Policy,
+) -> Option<std::sync::Arc<crate::backend::linux::NetworkAttachment>> {
+    None
 }
 
 /// The tag the guest mounts the workspace by.
@@ -479,10 +518,19 @@ fn shares_for(policy: &Policy, project_dir: &Path, home: &Path) -> Vec<Share> {
             continue;
         };
         let host_path = crate::grant::expand_home(path, home);
+        // CANONICALIZED so a symlinked source attaches the directory it
+        // points at, not the link: the exclusion check works on the share's
+        // real inode, and an unresolved link would be shared as itself.
+        // A source that does not resolve is left as written — the launch
+        // refuses it below rather than mounting something unverifiable.
+        let host_path = std::fs::canonicalize(&host_path).unwrap_or(host_path);
         // The project directory is already shared as the workspace. A
         // config that also mounts `.` would otherwise get two shares of
         // one directory, which VZ accepts and the guest then sees twice.
-        if host_path == project_dir {
+        if host_path == project_dir
+            || host_path
+                == std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf())
+        {
             continue;
         }
         shares.push(Share {
@@ -561,7 +609,28 @@ pub fn provision_root(image: &Image, paths: &ProjectPaths) -> Result<PathBuf, st
     // recreated rather than persisted. Measured by counting `initdb` runs
     // in the console across a stop/start cycle: two boots, two initdbs.
     let target = root_image(paths);
-    if target.exists() {
+    // STAMPED with the image this copy was made from. Without it, a
+    // project that runs `rachna build` after changing packages gets a NEW
+    // image directory (the directory name carries the closure key) but
+    // keeps booting the OLD root — measured: `start` printed "boots THIS
+    // image, with your packages" while the guest ran the previous
+    // entrypoint, because the kernel/initramfs are read per-boot but the
+    // root disk was copied once.
+    let stamp = target.with_file_name("root.image");
+    // The stamp is path + size + mtime of the SOURCE root, so a rebuild
+    // into the same directory (same closure key, new entrypoint baked)
+    // still counts as a new image — the path alone would not.
+    let source = std::fs::canonicalize(&image.root).unwrap_or_else(|_| image.root.clone());
+    let meta = std::fs::metadata(&source).ok();
+    let from = format!(
+        "{}@{}:{}",
+        source.display(),
+        meta.as_ref().map_or(0, |m| m.len()),
+        meta.and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs())
+    );
+    if target.exists() && std::fs::read_to_string(&stamp).ok().as_deref() == Some(from.as_str()) {
         return Ok(target);
     }
     if let Some(parent) = target.parent() {
@@ -577,6 +646,7 @@ pub fn provision_root(image: &Image, paths: &ProjectPaths) -> Result<PathBuf, st
             ),
         )
     })?;
+    std::fs::write(&stamp, &from)?;
     Ok(target)
 }
 
@@ -1300,6 +1370,54 @@ mod tests {
     }
 
     #[test]
+    fn a_symlinked_mount_source_is_shared_as_the_directory_it_points_at() {
+        // `shares_for` canonicalizes the source so the share — and the
+        // exclusion check, which works on the share's real inode — covers
+        // the directory the link names, not the link itself.
+        let root_dir = scratch("symlink");
+        let dir = crate::layout::guest_dir(&root_dir, crate::layout::GUEST_VERSION, host_arch());
+        std::fs::create_dir_all(&dir).expect("dirs");
+        for name in ["Image", "initramfs.gz", "root.img"] {
+            std::fs::write(dir.join(name), b"x").expect("file");
+        }
+        let image = Image::find(&root_dir).expect("found");
+        let project = crate::layout::ProjectId::new("symlink-01").expect("id");
+        let paths = ProjectPaths::new(&root_dir, &project);
+
+        let real = root_dir.join("real-config");
+        let link = root_dir.join("config-link");
+        std::fs::create_dir_all(&real).expect("dir");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+
+        let mut policy = policy();
+        policy.grants = vec![crate::grant::Grant::Filesystem {
+            path: link.clone(),
+            target: Some(PathBuf::from("/home/dev/.config")),
+            access: crate::decision::Access::ReadOnly,
+        }];
+        let launch = launch_for(
+            &policy,
+            &image,
+            &paths,
+            Path::new("/some/project"),
+            Path::new("/Users/someone"),
+            PathBuf::from("/tmp/root.img"),
+            PathBuf::from("/tmp/state.img"),
+        );
+        let declared = launch
+            .shares
+            .iter()
+            .find(|s| s.tag != WORKSPACE_TAG)
+            .expect("the declared mount is missing");
+        assert_eq!(
+            declared.host_path,
+            std::fs::canonicalize(&real).expect("real"),
+            "the symlink was shared as a link, not as the directory it names"
+        );
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
     fn mounting_the_project_directory_does_not_share_it_twice() {
         // `{ source = "."; }` is a reasonable thing to write, and the
         // workspace is already that directory — two shares of one path is
@@ -1377,6 +1495,40 @@ mod tests {
             std::fs::read(&again).expect("readable"),
             b"project-has-written-here",
             "starting again overwrote the project's own state"
+        );
+
+        // But a DIFFERENT image re-copies: after `rachna build` with new
+        // packages the image lives in a new directory, and booting the
+        // new kernel with the old root ran the previous entrypoint —
+        // measured on a real start.
+        let new_dir = crate::layout::project_guest_dir(
+            &root,
+            crate::layout::GUEST_VERSION,
+            host_arch(),
+            "newclosurekey",
+        );
+        std::fs::create_dir_all(&new_dir).expect("dirs");
+        std::fs::write(new_dir.join("Image"), b"k2").expect("k");
+        std::fs::write(new_dir.join("initramfs.gz"), b"i2").expect("i");
+        std::fs::write(new_dir.join("root.img"), b"new-root").expect("r");
+        let new_image = Image::in_dir(new_dir.clone()).expect("new image");
+        let refreshed =
+            provision_root(&new_image, &ProjectPaths::new(&root, &first)).expect("refresh");
+        assert_eq!(
+            std::fs::read(&refreshed).expect("readable"),
+            b"new-root",
+            "the project kept booting the previous image's root disk"
+        );
+
+        // And a REBUILD INTO THE SAME image directory (same closure key,
+        // new entrypoint) also re-copies — the stamp is not just the path.
+        std::fs::write(new_dir.join("root.img"), b"rebuilt-root").expect("r");
+        let rebuilt =
+            provision_root(&new_image, &ProjectPaths::new(&root, &first)).expect("rebuilt");
+        assert_eq!(
+            std::fs::read(&rebuilt).expect("readable"),
+            b"rebuilt-root",
+            "a rebuilt image in the same directory did not refresh the root"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

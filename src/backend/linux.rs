@@ -129,7 +129,44 @@ pub struct Launch {
     pub console_log: PathBuf,
     /// The API socket, for `ch-remote`.
     pub api_socket: PathBuf,
+    /// Host-mediated networking: `None` when the policy's tier is `none`
+    /// (no device at all — deny-by-default is structural, `03` §1).
+    ///
+    /// `guest_fd` is attached to the VM's network device; `host_fd` is the
+    /// other end, which the broker reads and writes raw L2 frames on. On
+    /// macOS that is a `socketpair(AF_UNIX, SOCK_DGRAM)` (`02` §7, no
+    /// privileges); on Linux it is the tap fd (`--net fd=`).
+    ///
+    /// `Arc` so `Launch`'s `Clone` is a pointer clone — the fds themselves
+    /// are dup'd only where they are handed to the hypervisor.
+    pub network: Option<std::sync::Arc<NetworkAttachment>>,
 }
+
+/// One end of the data path for host-mediated networking.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct NetworkAttachment {
+    /// The fd the guest's network device is attached to.
+    pub guest_fd: std::os::unix::io::OwnedFd,
+    /// The fd the broker owns; every guest frame arrives here.
+    pub host_fd: std::os::unix::io::OwnedFd,
+}
+
+/// Two attachments are the same data path iff they hold the same fds.
+///
+/// `OwnedFd` has no `PartialEq`, so this compares raw descriptors — the only
+/// identity an fd has. Used by `Launch`'s derived `PartialEq`, which tests
+/// rely on.
+#[cfg(unix)]
+impl PartialEq for NetworkAttachment {
+    fn eq(&self, other: &Self) -> bool {
+        use std::os::unix::io::AsRawFd;
+        self.guest_fd.as_raw_fd() == other.guest_fd.as_raw_fd()
+            && self.host_fd.as_raw_fd() == other.host_fd.as_raw_fd()
+    }
+}
+#[cfg(unix)]
+impl Eq for NetworkAttachment {}
 
 impl Launch {
     /// The `cloud-hypervisor` arguments.
@@ -462,6 +499,7 @@ mod tests {
             }],
             console_log: PathBuf::from("/p/console.log"),
             api_socket: PathBuf::from("/p/api.sock"),
+            network: None,
         }
     }
 

@@ -325,6 +325,77 @@ mod tests {
     // ---- names are validated, because they become filenames ------------
 
     #[test]
+    fn a_name_displays_as_itself_and_lands_in_the_snapshot_dir() {
+        // Display and `path` are what the listing and the unlink use; a
+        // Default impl would print an empty name and point at the bare
+        // directory.
+        let name = SnapshotName::new("before-upgrade").expect("valid");
+        assert_eq!(name.to_string(), "before-upgrade");
+        let (paths, root) = paths("display");
+        assert_eq!(
+            name.path(&paths),
+            paths.snapshot_dir().join("before-upgrade.vzvmsave")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn age_uses_strict_boundaries() {
+        // Each boundary pins a `<`: with `<=` the value one step above a
+        // threshold would fall into the unit below ("60s" printing "just
+        // now", "3600s" printing "59m ago").
+        let at = |s: u64| Snapshot {
+            name: SnapshotName::new("s").expect("name"),
+            bytes: 1,
+            age_seconds: s,
+        };
+        assert_eq!(at(0).age(), "just now");
+        assert_eq!(at(59).age(), "just now");
+        assert_eq!(at(60).age(), "1m ago");
+        assert_eq!(at(3599).age(), "59m ago");
+        assert_eq!(at(3600).age(), "1h ago");
+        assert_eq!(at(86_399).age(), "23h ago");
+        assert_eq!(at(86_400).age(), "1d ago");
+    }
+
+    #[test]
+    fn render_marks_exactly_the_held_snapshot() {
+        // The `held == Some(&name)` comparison: with `!=` every OTHER row
+        // gets the `*`.
+        let held = SnapshotName::new("b").expect("name");
+        let snaps = [
+            Snapshot {
+                name: SnapshotName::new("a").expect("name"),
+                bytes: 1,
+                age_seconds: 0,
+            },
+            Snapshot {
+                name: held.clone(),
+                bytes: 1,
+                age_seconds: 0,
+            },
+        ];
+        let text = render(&snaps, Some(&held));
+        assert!(
+            text.lines().any(|l| l.starts_with("* b")),
+            "held row not marked: {text}"
+        );
+        assert!(
+            text.lines().any(|l| l.starts_with("  a")),
+            "unheld row wrong: {text}"
+        );
+        assert!(
+            !text.lines().any(|l| l.starts_with("* a")),
+            "unheld row was marked: {text}"
+        );
+        let none = render(&snaps, None);
+        assert!(
+            !none.lines().any(|l| l.starts_with('*')),
+            "nothing held, yet a row is marked: {none}"
+        );
+    }
+
+    #[test]
     fn a_name_cannot_escape_the_snapshot_directory() {
         // The attack, and `ProjectId` is the model: a name with a separator
         // is an attempt to write elsewhere, whether or not it was meant as

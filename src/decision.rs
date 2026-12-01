@@ -151,6 +151,14 @@ pub enum DenyReason {
     /// behalf is not a boundary, because the guest can dial an IP and skip DNS
     /// (`02` §7). It is a distinct denial so it can be explained distinctly.
     DirectAddressBypass { literal: String },
+    /// The tier permits network but not *this* address.
+    ///
+    /// `tier = "internet"` is "every public host, never this machine's
+    /// addresses or its networks" (`00` §3.9), so a literal private,
+    /// loopback or link-local address is outside the tier. Only the broker
+    /// sees addresses, which is why `net.rs` produces this — but the reason
+    /// lives here, with the rest of the vocabulary.
+    AddressOutsideTier { address: String },
     /// No grant covers the target.
     NoMatchingGrant { category: Category },
     /// A grant covers the target, but not at this access level.
@@ -178,6 +186,7 @@ impl DenyReason {
             | Self::NoMatchingGrant { category }
             | Self::BackendCannotEnforce { category } => Some(*category),
             Self::DirectAddressBypass { .. }
+            | Self::AddressOutsideTier { .. }
             | Self::InsufficientAccess { .. }
             | Self::ToolRoleForbids { .. } => None,
         }
@@ -197,7 +206,8 @@ impl DenyReason {
             | Self::DirectAddressBypass { .. } => true,
             Self::ProfileForbids { .. }
             | Self::ToolRoleForbids { .. }
-            | Self::BackendCannotEnforce { .. } => false,
+            | Self::BackendCannotEnforce { .. }
+            | Self::AddressOutsideTier { .. } => false,
         }
     }
 }
@@ -372,6 +382,9 @@ mod tests {
             DenyReason::DirectAddressBypass {
                 literal: "10.0.0.1:443".to_owned(),
             },
+            DenyReason::AddressOutsideTier {
+                address: "192.168.1.1".to_owned(),
+            },
             DenyReason::NoMatchingGrant {
                 category: Category::Filesystem,
             },
@@ -392,6 +405,7 @@ mod tests {
             match reason {
                 DenyReason::ProfileForbids { .. }
                 | DenyReason::DirectAddressBypass { .. }
+                | DenyReason::AddressOutsideTier { .. }
                 | DenyReason::NoMatchingGrant { .. }
                 | DenyReason::InsufficientAccess { .. }
                 | DenyReason::ToolRoleForbids { .. }

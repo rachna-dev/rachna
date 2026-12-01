@@ -190,4 +190,12 @@ exclude_re = [
   "replace commands::read_answer ->",
   "in commands::read_answer_line\\b",
   "replace commands::read_answer_line ->",
+  # `parse_add`'s guard `*other != "package"` is SHADOWED by the
+  # `["package", name]` arm above it, so replacing the guard with `true`
+  # changes nothing: `add package jq` matches the earlier arm either way.
+  # Verified by applying the mutation by hand and running the parse tests
+  # — the suite passes, and the arm order makes that correct rather than a
+  # gap. Excluded by NAME; the sibling arms (`[other]`, `[]`) ARE killed by
+  # `add_package_parses_and_a_single_unknown_noun_is_named`.
+  "replace match guard .* != \"package\" with true in parse_add",
 ]

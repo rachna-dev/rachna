@@ -118,7 +118,8 @@ fn at_of(error: &ConfigError) -> &str {
         | ConfigError::UnknownKey { at }
         | ConfigError::Missing { at }
         | ConfigError::Duplicate { at, .. }
-        | ConfigError::MalformedEndpoint { at, .. } => at,
+        | ConfigError::MalformedEndpoint { at, .. }
+        | ConfigError::InvalidPath { at, .. } => at,
     }
 }
 
@@ -186,6 +187,18 @@ fn describe(error: &ConfigError) -> (String, String, Vec<String>) {
                  did not write"
                     .to_owned(),
             ],
+        ),
+
+        ConfigError::InvalidPath { at, found, reason } => (
+            format!("`{found}` is not a usable path here"),
+            (*reason).to_owned(),
+            // True for both reasons: a relative path resolves against the
+            // CLI's cwd and a `..` is a traversal — neither is stated
+            // plainly in the file, and the file is the only authority.
+            vec![format!(
+                "{}: write it plainly — absolute, or `~/…` for the home directory",
+                quoted(at)
+            )],
         ),
     }
 }

@@ -61,16 +61,18 @@
 use crate::backend::linux::Launch;
 use objc2::rc::Retained;
 use objc2::AnyThread;
-use objc2_foundation::{NSArray, NSError, NSString, NSURL};
+use objc2_foundation::{NSArray, NSError, NSFileHandle, NSString, NSURL};
 use objc2_virtualization::{
     VZDirectorySharingDeviceConfiguration, VZDiskImageStorageDeviceAttachment,
-    VZEntropyDeviceConfiguration, VZFileSerialPortAttachment, VZLinuxBootLoader,
-    VZSerialPortConfiguration, VZSharedDirectory, VZSingleDirectoryShare,
-    VZStorageDeviceConfiguration, VZVirtioBlockDeviceConfiguration,
-    VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioEntropyDeviceConfiguration,
-    VZVirtioFileSystemDeviceConfiguration, VZVirtualMachine, VZVirtualMachineConfiguration,
+    VZEntropyDeviceConfiguration, VZFileHandleNetworkDeviceAttachment, VZFileSerialPortAttachment,
+    VZLinuxBootLoader, VZMACAddress, VZNetworkDeviceConfiguration, VZSerialPortConfiguration,
+    VZSharedDirectory, VZSingleDirectoryShare, VZStorageDeviceConfiguration,
+    VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
+    VZVirtioEntropyDeviceConfiguration, VZVirtioFileSystemDeviceConfiguration,
+    VZVirtioNetworkDeviceConfiguration, VZVirtualMachine, VZVirtualMachineConfiguration,
     VZVirtualMachineState,
 };
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -198,7 +200,7 @@ impl std::fmt::Display for VmError {
             Self::Missing(path) => write!(
                 f,
                 "the guest image is incomplete: {} is missing. \
-                 Run `rachna doctor` to re-fetch it",
+                 Re-fetch or build it: ./ci/build-guest.sh",
                 path.display()
             ),
             Self::UnusableMount { path, why } => write!(
@@ -248,6 +250,12 @@ pub struct Guest {
     /// with `VZErrorRestore` — so holding it is not an optimisation.
     config: Retained<VZVirtualMachineConfiguration>,
     snapshotable: bool,
+    /// The dup'd guest-side fd of the network attachment, held so the device
+    /// stays backed while the VM runs. `None` when the tier is `none` and no
+    /// device was attached. Never read — holding it IS the point — so the
+    /// underscore keeps the dead-code lint quiet about that.
+    #[cfg(unix)]
+    _network_fd: Option<std::os::unix::io::OwnedFd>,
 }
 
 impl std::fmt::Debug for Guest {
@@ -342,6 +350,10 @@ impl Guest {
                 return Err(VmError::Missing(required.clone()));
             }
         }
+        // The dup'd fd of the network attachment, filled in below if the
+        // launch carries one; stored on the Guest at the end.
+        #[cfg(unix)]
+        let mut _network_fd: Option<std::os::unix::io::OwnedFd> = None;
 
         // SAFETY: every call below is an ObjC message send through
         // objc2-virtualization. The arguments are owned Rust values or
@@ -421,6 +433,47 @@ impl Guest {
             let entropies: Retained<NSArray<VZEntropyDeviceConfiguration>> =
                 NSArray::from_retained_slice(&[Retained::into_super(entropy)]);
             config.setEntropyDevices(&entropies);
+
+            // The network device, attached to OUR fd when the policy's tier
+            // permits network (`03` §1). `VZFileHandleNetworkDeviceAttachment`
+            // hands every guest frame to the broker on the other end of the
+            // socketpair, which is what makes the allowlist enforceable —
+            // `VZNATNetworkDeviceAttachment` would be unmediated and is never
+            // used behind a policy that claims one (`02` §9.7).
+            //
+            // `tier = "none"` attaches NO device: deny-by-default is
+            // structural, the guest has no interface at all.
+            if let Some(net) = &launch.network {
+                // try_clone dups the fd so this module does not take
+                // ownership of the caller's copy; the dup is stored on the
+                // Guest below and lives as long as the VM.
+                let fd = net
+                    .guest_fd
+                    .try_clone()
+                    .map_err(|e| VmError::Invalid(format!("dup network fd: {e}")))?;
+                // (Inside the surrounding unsafe block, like every VZ call.)
+                let handle = NSFileHandle::initWithFileDescriptor_closeOnDealloc(
+                    NSFileHandle::alloc(),
+                    fd.as_raw_fd(),
+                    false,
+                );
+                let attachment = VZFileHandleNetworkDeviceAttachment::initWithFileHandle(
+                    VZFileHandleNetworkDeviceAttachment::alloc(),
+                    &handle,
+                );
+                let device = VZVirtioNetworkDeviceConfiguration::new();
+                device.setAttachment(Some(&attachment));
+                let mac = VZMACAddress::initWithString(
+                    VZMACAddress::alloc(),
+                    &NSString::from_str(crate::net::nat::GUEST_MAC_STR),
+                )
+                .ok_or_else(|| VmError::Invalid("the broker MAC string is invalid".to_owned()))?;
+                device.setMACAddress(&mac);
+                let devices: Retained<NSArray<VZNetworkDeviceConfiguration>> =
+                    NSArray::from_retained_slice(&[Retained::into_super(device)]);
+                config.setNetworkDevices(&devices);
+                _network_fd = Some(fd);
+            }
 
             // Disks, in attachment order — the guest addresses these as
             // /dev/vda, /dev/vdb in this order, and `snapshot.rs` records
@@ -547,6 +600,8 @@ impl Guest {
                 vm,
                 config,
                 snapshotable,
+                #[cfg(unix)]
+                _network_fd,
             })
         }
     }
@@ -897,6 +952,83 @@ impl Guest {
     }
 }
 
+/// Probes whether host-mediated networking can be set up on this host: a
+/// socketpair for the guest side and a BPF device for the WAN side.
+/// `02` §7 measured both needing no privileges on macOS.
+#[cfg(target_os = "macos")]
+pub fn probe_network() -> Result<(), String> {
+    std::os::unix::net::UnixDatagram::pair().map_err(|e| format!("socketpair: {e}"))?;
+    bpf_open().map_err(|e| {
+        format!(
+            "no usable /dev/bpf device ({e}); they are root-only on this \
+             host, and the broker's WAN side needs one on en0"
+        )
+    })?;
+    Ok(())
+}
+
+/// Opens any `/dev/bpfN`.
+///
+/// `02` §7 measured the devices as mode 0666 and needing no privileges —
+/// that was wrong on a current macOS: they are `crw------- root:wheel` here,
+/// so opening one needs root. Recorded so the next reader does not trust
+/// the old number (`00` §7's correction pattern).
+#[cfg(target_os = "macos")]
+fn bpf_open() -> std::io::Result<std::fs::File> {
+    (0..256)
+        .find_map(|i| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(format!("/dev/bpf{i}"))
+                .ok()
+        })
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no /dev/bpf device"))
+}
+
+/// Opens the WAN side of the network broker: a BPF fd bound to `interface`.
+///
+/// All BPF ioctls in the crate live here — this is the one module
+/// `tests/unsafe_containment.rs` permits to lift the `unsafe_code` deny —
+/// because rustix deliberately does not wrap BPF device ioctls and std has
+/// no safe path to one (`Cargo.toml` records the `libc` choice).
+#[cfg(target_os = "macos")]
+pub fn bpf_wan(interface: &str) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let file = bpf_open()?;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid, open BPF device, and these are the standard
+    // BPF setup ioctls (`02` §7), each checked for -1. `ifr_name` is a fixed
+    // 16-byte field and the name is length-checked before the copy.
+    unsafe {
+        let mut ifr: libc::ifreq = std::mem::zeroed();
+        let name = std::ffi::CString::new(interface).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad interface name")
+        })?;
+        let bytes = name.as_bytes_with_nul();
+        if bytes.len() > ifr.ifr_name.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "interface name too long",
+            ));
+        }
+        ifr.ifr_name
+            .as_mut_ptr()
+            .copy_from_nonoverlapping(bytes.as_ptr().cast::<libc::c_char>(), bytes.len());
+        if libc::ioctl(fd, libc::BIOCSETIF, &mut ifr) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let one: libc::c_int = 1;
+        if libc::ioctl(fd, libc::BIOCSHDRCMPLT, &one) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::ioctl(fd, libc::BIOCIMMEDIATE, &one) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -976,12 +1108,16 @@ mod tests {
     }
 
     #[test]
-    fn the_guest_image_error_still_points_at_doctor() {
-        // The OTHER half of the split: a genuinely incomplete install is
-        // what `rachna doctor` fixes, so that advice must survive.
+    fn the_guest_image_error_points_at_a_command_that_works() {
+        // The OTHER half of the split: a genuinely incomplete install needs
+        // re-fetching. The advice must name something that WORKS — `rachna
+        // doctor` is not built (exits 70), and an offered command that fails
+        // spends the user's trust — so it points at the script that builds
+        // the image, same as BootError::NoImage.
         let text = VmError::Missing(std::path::PathBuf::from("/no/kernel")).to_string();
         assert!(text.contains("guest image is incomplete"), "{text}");
-        assert!(text.contains("rachna doctor"), "{text}");
+        assert!(text.contains("ci/build-guest.sh"), "{text}");
+        assert!(!text.contains("rachna doctor"), "{text}");
         // The run of stray spaces that was in the literal.
         assert!(
             !text.contains("  "),
@@ -1026,6 +1162,7 @@ mod tests {
             shares: Vec::new(),
             console_log: std::path::PathBuf::from("/tmp/rachna-test-console.log"),
             api_socket: std::path::PathBuf::from("/tmp/rachna-test-api.sock"),
+            network: None,
         };
         match Guest::new(&launch) {
             Err(VmError::Missing(path)) => {

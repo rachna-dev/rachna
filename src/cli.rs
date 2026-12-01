@@ -1535,6 +1535,141 @@ mod tests {
     }
 
     #[test]
+    fn add_package_parses_and_a_single_unknown_noun_is_named() {
+        // The success case pins the guard: `[other, ..] if *other !=
+        // "package"` must NOT fire for `add package jq`, and the single-word
+        // `[other]` arm must fire for `add service`.
+        assert_eq!(
+            command(&["rachna", "add", "package", "jq"]),
+            Command::Edit(Edit::AddPackage {
+                name: "jq".to_owned()
+            })
+        );
+        let one = parse(&["rachna", "add", "service"]).expect_err("not a noun");
+        assert!(
+            matches!(&one, CliError::UnknownNoun { given, expected, .. } if given == "service" && *expected == "package"),
+            "{one:?}"
+        );
+    }
+
+    #[test]
+    fn expose_needs_a_kind_then_a_name() {
+        let bare = parse(&["rachna", "expose"]).expect_err("needs a kind");
+        assert!(
+            matches!(&bare, CliError::MissingArgument { what, .. } if what.contains("a kind")),
+            "{bare:?}"
+        );
+        let one = parse(&["rachna", "expose", "lsp"]).expect_err("needs a name");
+        assert!(
+            matches!(&one, CliError::MissingArgument { what, .. } if what.contains("name")),
+            "{one:?}"
+        );
+    }
+
+    #[test]
+    fn set_with_no_args_is_a_missing_path_not_a_count_complaint() {
+        // The `[]` arm must stay distinct from the catch-all: deleting it
+        // makes `set` bare fall through to TooManyArguments, whose message
+        // also contains "option path" — so the variant, not the substring,
+        // is what pins the arm.
+        let bare = parse(&["rachna", "set"]).expect_err("needs a path");
+        assert!(
+            matches!(&bare, CliError::MissingArgument { what, .. } if what.contains("an option path")),
+            "{bare:?}"
+        );
+    }
+
+    #[test]
+    fn a_read_write_flag_alone_means_read_write() {
+        // The `(_, true)` arm of the access match: without it, `--read-write`
+        // alone parses as `None` and the grant silently becomes read-only —
+        // the safe-looking direction of a wrong answer.
+        match command(&["rachna", "allow", "fs", "/tmp", "--read-write"]) {
+            Command::Edit(Edit::Allow { access, .. }) => {
+                assert_eq!(access, Some(Access::ReadWrite));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn suspend_and_resume_parse_their_optional_name() {
+        // `parse_named`'s match: deleting the "suspend" arm would turn every
+        // `rachna suspend` into a Resume.
+        assert_eq!(
+            command(&["rachna", "suspend"]),
+            Command::Suspend { name: None }
+        );
+        assert_eq!(
+            command(&["rachna", "suspend", "before-upgrade"]),
+            Command::Suspend {
+                name: Some("before-upgrade".to_owned())
+            }
+        );
+        assert_eq!(
+            command(&["rachna", "resume", "before-upgrade"]),
+            Command::Resume {
+                name: Some("before-upgrade".to_owned())
+            }
+        );
+    }
+
+    #[test]
+    fn the_unimplemented_verbs_are_exactly_the_stubs() {
+        // `is_unimplemented` feeds the review prompt's "does this command
+        // actually work" check (summary.rs), so a constant `false` would let
+        // the prompt advertise a verb that exits 70. Pin every variant.
+        for (cmd, unimplemented) in [
+            (Command::Init { template: None }, false),
+            (
+                Command::Start {
+                    accept: false,
+                    supervise: false,
+                },
+                false,
+            ),
+            (Command::Stop, false),
+            (Command::Suspend { name: None }, false),
+            (Command::Resume { name: None }, false),
+            (Command::Snapshots, false),
+            (Command::Status, false),
+            (Command::Version, false),
+            (Command::Help, false),
+            (Command::Build, true),
+            (Command::Doctor, true),
+            (
+                Command::Config {
+                    action: ConfigAction::Inspect,
+                },
+                true,
+            ),
+            (
+                Command::Audit {
+                    narrow: false,
+                    ci: false,
+                },
+                true,
+            ),
+            (
+                Command::Explain {
+                    run_id: "run/x".to_owned(),
+                },
+                true,
+            ),
+            (
+                Command::Edit(Edit::Allow {
+                    category: Category::Network,
+                    targets: vec!["example.com:443".to_owned()],
+                    access: None,
+                }),
+                true,
+            ),
+        ] {
+            assert_eq!(cmd.is_unimplemented(), unimplemented, "{cmd:?}");
+        }
+    }
+
+    #[test]
     fn set_needs_both_halves_and_distinguishes_which_is_missing() {
         let no_path = parse(&["rachna", "set"]).expect_err("needs a path");
         assert!(no_path.to_string().contains("option path"), "{no_path}");

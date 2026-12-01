@@ -71,6 +71,19 @@ pub enum ConfigError {
     Missing { at: String },
     /// A network endpoint could not be parsed.
     MalformedEndpoint { at: String, found: String },
+    /// A mount path is not usable as declared.
+    ///
+    /// Carries the reason, because "invalid path" without one sends the user
+    /// hunting. Sources must be absolute or `~`-relative (a bare relative
+    /// path would resolve against whatever the CLI's cwd happens to be —
+    /// `grant::expand_home` leaves it untouched), and neither side may
+    /// contain `..` (the policy is the authority, and a traversal component
+    /// is not a path anyone can audit at a glance).
+    InvalidPath {
+        at: String,
+        found: String,
+        reason: &'static str,
+    },
     /// The same value was declared twice in one list.
     ///
     /// Nix accepts `[ nodejs_22 nodejs_22 ]` silently — a list, two
@@ -101,6 +114,7 @@ impl fmt::Display for ConfigError {
                 f,
                 "{at}: {found:?} is not a host:port — try \"example.com:443\""
             ),
+            Self::InvalidPath { at, found, reason } => write!(f, "{at}: {found:?} — {reason}"),
         }
     }
 }
@@ -373,7 +387,25 @@ fn parse_endpoint(text: &str) -> Option<Endpoint> {
     Endpoint::new(host, port.parse().ok()?).ok()
 }
 
+/// Whether a declared mount path is auditable as written.
+///
+/// Absolute or `~`-relative only: a bare relative `source` would resolve
+/// against whatever directory the CLI happens to run in, and `..` in either
+/// side is a traversal the policy file should never need.
+fn declarable_path(path: &str) -> Result<(), &'static str> {
+    use std::path::Component;
+    let p = std::path::Path::new(path);
+    if p.strip_prefix("~").is_err() && !p.is_absolute() {
+        return Err("must be an absolute path or start with `~`");
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("must not contain `..`");
+    }
+    Ok(())
+}
+
 fn mount_grants(root: &Object, grants: &mut Vec<Grant>, errors: &mut Vec<ConfigError>) {
+    let mut seen_sources: Vec<String> = Vec::new();
     each_in_list(
         root,
         "filesystem",
@@ -398,6 +430,46 @@ fn mount_grants(root: &Object, grants: &mut Vec<Grant>, errors: &mut Vec<ConfigE
                 .get("target")
                 .and_then(|value| value.as_str())
                 .map(PathBuf::from);
+            // Both sides validated as written, because the policy file is
+            // the only authority and an unauditable path is not one. A
+            // source that fails is not granted — the error is fatal anyway
+            // (`parse_both` returns neither artifact on any problem).
+            let source_ok = match &source {
+                Some(source) => match declarable_path(source) {
+                    Ok(()) => {
+                        if seen_sources.contains(source) {
+                            errors.push(ConfigError::Duplicate {
+                                at: format!("{at}.source"),
+                                found: source.clone(),
+                            });
+                            false
+                        } else {
+                            seen_sources.push(source.clone());
+                            true
+                        }
+                    }
+                    Err(reason) => {
+                        errors.push(ConfigError::InvalidPath {
+                            at: format!("{at}.source"),
+                            found: source.clone(),
+                            reason,
+                        });
+                        false
+                    }
+                },
+                None => false,
+            };
+            if let Some(target) = &target {
+                if let Some(t) = target.to_str() {
+                    if let Err(reason) = declarable_path(t) {
+                        errors.push(ConfigError::InvalidPath {
+                            at: format!("{at}.target"),
+                            found: t.to_owned(),
+                            reason,
+                        });
+                    }
+                }
+            }
             let access = match mount.get("access").and_then(|v| v.as_str()) {
                 // Through `Access::parse`, not a match here: these two words
                 // had four separate spellings in this file, which is the
@@ -415,7 +487,7 @@ fn mount_grants(root: &Object, grants: &mut Vec<Grant>, errors: &mut Vec<ConfigE
                 // field cannot silently grant writes.
                 None => Some(Access::ReadOnly),
             };
-            if let (Some(source), Some(access)) = (source, access) {
+            if let (Some(source), Some(access), true) = (source, access, source_ok) {
                 grants.push(Grant::Filesystem {
                     path: PathBuf::from(source),
                     target,
@@ -733,9 +805,14 @@ mod tests {
     fn a_mount_without_a_target_is_still_valid() {
         // The target is OPTIONAL: the common case is the workspace, and
         // requiring a destination for it would be ceremony.
+        //
+        // `source = ./.` in Nix evaluates to the ABSOLUTE path of the
+        // project directory, so the JSON always carries an absolute source
+        // — a bare relative string here would mean the fixture was
+        // hand-written, not captured.
         let policy = parse(
             r#"{ "tier": "allowlist", "profile": "development",
-                  "filesystem": { "mounts": [ { "source": "." } ] } }"#,
+                  "filesystem": { "mounts": [ { "source": "/Users/you/proj" } ] } }"#,
             Capabilities::all(),
         )
         .expect("a mount with no target must parse");
@@ -953,6 +1030,93 @@ mod tests {
         assert!(errors(json).contains(&ConfigError::Missing {
             at: "filesystem.mounts[0].source".to_owned()
         }));
+    }
+
+    #[test]
+    fn a_relative_mount_source_is_refused() {
+        // A relative source would resolve against the CLI's cwd at launch,
+        // which is not a path the policy file states — so it is not
+        // auditable, and the file is the only authority.
+        let json = r#"{ "tier": "none", "profile": "development",
+                        "filesystem": { "mounts": [ { "source": "./dotfiles" } ] } }"#;
+        assert!(errors(json).contains(&ConfigError::InvalidPath {
+            at: "filesystem.mounts[0].source".to_owned(),
+            found: "./dotfiles".to_owned(),
+            reason: "must be an absolute path or start with `~`",
+        }));
+    }
+
+    #[test]
+    fn a_mount_source_with_dotdot_is_refused_even_when_absolute() {
+        let json = r#"{ "tier": "none", "profile": "development",
+                        "filesystem": { "mounts": [
+                          { "source": "/Users/me/../me/../etc" } ] } }"#;
+        assert!(errors(json).contains(&ConfigError::InvalidPath {
+            at: "filesystem.mounts[0].source".to_owned(),
+            found: "/Users/me/../me/../etc".to_owned(),
+            reason: "must not contain `..`",
+        }));
+    }
+
+    #[test]
+    fn a_tilde_source_is_allowed() {
+        let json = r#"{ "tier": "none", "profile": "development",
+                        "filesystem": { "mounts": [
+                          { "source": "~/.config/nvim" } ] } }"#;
+        let policy = parsed(json);
+        assert_eq!(
+            policy.grants,
+            [Grant::Filesystem {
+                path: PathBuf::from("~/.config/nvim"),
+                target: None,
+                access: Access::ReadOnly,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_relative_mount_target_is_refused() {
+        // The target is a GUEST path; a relative one would land wherever
+        // the guest's init happens to be, which is not a grant anyone wrote.
+        let json = r#"{ "tier": "none", "profile": "development",
+                        "filesystem": { "mounts": [
+                          { "source": "/p", "target": "workspace" } ] } }"#;
+        assert!(errors(json).contains(&ConfigError::InvalidPath {
+            at: "filesystem.mounts[0].target".to_owned(),
+            found: "workspace".to_owned(),
+            reason: "must be an absolute path or start with `~`",
+        }));
+    }
+
+    #[test]
+    fn the_same_mount_source_twice_is_a_duplicate_error() {
+        let json = r#"{ "tier": "none", "profile": "development",
+                        "filesystem": { "mounts": [
+                          { "source": "/p", "target": "/a" },
+                          { "source": "/p", "target": "/b" } ] } }"#;
+        assert!(errors(json).contains(&ConfigError::Duplicate {
+            at: "filesystem.mounts[1].source".to_owned(),
+            found: "/p".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn one_invalid_mount_fails_the_whole_config_not_just_that_mount() {
+        // `parse_both` returns neither artifact on any problem, so a valid
+        // mount next to an invalid one must not slip through either.
+        let json = r#"{ "tier": "none", "profile": "development",
+                        "filesystem": { "mounts": [
+                          { "source": "/fine", "target": "/a" },
+                          { "source": "../etc" } ] } }"#;
+        let err = parse(json, Capabilities::all()).expect_err("must fail");
+        assert!(
+            err.all().iter().any(|e| matches!(
+                e,
+                ConfigError::InvalidPath { found, .. } if found == "../etc"
+            )),
+            "{:?}",
+            err.all()
+        );
     }
 
     // ---- ports -----------------------------------------------------------

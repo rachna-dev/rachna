@@ -160,8 +160,10 @@ impl fmt::Display for Unenforceable {
             }
             Capability::Unknown { why } => {
                 writeln!(f, "  the capability could not be checked: {why}")?;
-                writeln!(f)?;
-                writeln!(f, "      rachna doctor")?;
+                // NO command offered here: `rachna doctor` is not built yet
+                // (`01` §7), and an offered command that exits 70 spends the
+                // user's trust — the same rule the review prompt applies to
+                // `revoke`. The `why` carries the specifics instead.
             }
         }
         writeln!(f)?;

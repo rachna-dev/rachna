@@ -99,6 +99,37 @@ impl ExecSpec {
         self.packages.is_empty() && self.services.is_empty()
     }
 
+    /// The declared variables as `NAME=value` lines, the exact text the
+    /// guest's init writes to `/etc/rachna-variables` and sources.
+    ///
+    /// One format, owned here, because the guest's parser and this writer
+    /// must agree byte for byte: a value containing a newline would become
+    /// two assignments, so the names are validated at parse time (no `=`,
+    /// no NUL) and values likewise reject NUL — but a newline in a VALUE is
+    /// legal in `execve` and dangerous here, so it is rejected too.
+    #[must_use]
+    pub fn variables_file_text(&self) -> String {
+        self.variables
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The declared variable NAMES, for display where values must not go.
+    ///
+    /// The start gate shows names only: which variables the guest sees is
+    /// part of what the user is approving, but the values live in
+    /// `rachna.nix` — the file the guest never sees (`00` §3.11) — and
+    /// printing them would put them in scrollback and CI logs.
+    #[must_use]
+    pub fn variable_names(&self) -> Vec<&str> {
+        self.variables
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
     /// The identity of the guest image this spec requires.
     ///
     /// Two projects declaring the same packages share one built image, so
@@ -313,11 +344,17 @@ fn variables(
             continue;
         }
         match value.as_str() {
-            Some(text) if text.contains('\0') => errors.push(ConfigError::WrongType {
-                at,
-                expected: "a value without NUL",
-                found: "a string containing NUL",
-            }),
+            // NUL cannot pass through `execve`, and a NEWLINE would split
+            // the `NAME=value` line format `variables_file_text` writes —
+            // one declared variable would become two assignments in the
+            // guest. Both are caught here rather than surfacing guest-side.
+            Some(text) if text.contains('\0') || text.contains('\n') => {
+                errors.push(ConfigError::WrongType {
+                    at,
+                    expected: "a value without NUL or newline",
+                    found: "a string containing NUL or a newline",
+                })
+            }
             Some(text) => variables.push((name.clone(), text.to_owned())),
             // Numbers and booleans are rejected rather than stringified: Nix
             // writes `PORT = 3000` happily, and silently turning that into
@@ -655,6 +692,36 @@ mod tests {
         ));
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].contains("NUL"), "{found:?}");
+    }
+
+    #[test]
+    fn a_newline_in_a_value_is_refused() {
+        // The guest receives variables as `NAME=value` LINES, so a newline
+        // in a value would smuggle a second assignment into the guest —
+        // `A = "x\nB=evil"` would set B. `execve` allows newlines; the file
+        // format does not, so the parse refuses it.
+        let found = errors(&with(
+            "\"environment\": { \"variables\": { \"A\": \"x\\nB=evil\" } }",
+        ));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("newline"), "{found:?}");
+    }
+
+    #[test]
+    fn variables_file_text_is_exactly_the_declared_pairs() {
+        // The writer and the guest's line parser must agree byte for byte;
+        // this is the one format, so a value with a space or `=` in it
+        // (legal in execve) round-trips as one line.
+        let exec = spec(&with(
+            r#""environment": { "variables": { "GREETING": "hello world", "A": "x=y" } }"#,
+        ));
+        assert_eq!(
+            exec.variables_file_text(),
+            "A=x=y\nGREETING=hello world",
+            "sorted by name, one NAME=value per line"
+        );
+        // Names only for display: values never leave rachna.nix's side.
+        assert_eq!(exec.variable_names(), ["A", "GREETING"]);
     }
 
     #[test]

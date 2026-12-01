@@ -1269,6 +1269,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn await_socket_accepts_a_socket_that_appears_within_the_budget() {
+        // The deadline check must not fire on the FIRST poll: with `>=`
+        // flipped to `<` (or the deadline computed in the past) this returns
+        // Err immediately even though the socket arrives well within budget.
+        let dir = std::env::temp_dir().join(format!("rachna-socket-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("late.sock");
+        let binder = path.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let _listener = std::os::unix::net::UnixListener::bind(&binder);
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        assert!(
+            await_socket(Role::Virtiofsd, &path, Duration::from_secs(10)).is_ok(),
+            "a socket that appears within the budget was not accepted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owns_and_reap_track_exactly_the_spawned_children() {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        let mut children = Children::default();
+        children.handles.push((pid, child));
+        // Both directions: owns must be true for the spawned pid and false
+        // for any other — a constant true or false fails one of these.
+        assert!(children.owns(pid));
+        assert!(!children.owns(pid.wrapping_add(1000)));
+        // `kill(1)`, not `libc::kill`: the crate denies `unsafe` outside the
+        // one permitted module, and this is a test.
+        let _ = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status();
+        children.reap(pid);
+        assert!(!children.owns(pid), "reap left the handle in place");
+        // Reaping a pid we never spawned is a no-op, not a panic.
+        children.reap(424_242);
+        assert!(!children.owns(424_242));
+    }
+
+    #[test]
+    fn is_empty_is_true_only_for_an_empty_record() {
+        // Both directions: a constant `true` or `false` fails one of these,
+        // and `stop`'s polling loop keys off this predicate.
+        let empty = Running {
+            processes: vec![],
+            transient: vec![],
+        };
+        let one = Running {
+            processes: vec![Supervised {
+                role: Role::Hypervisor,
+                pid: 42,
+            }],
+            transient: vec![],
+        };
+        assert!(empty.is_empty());
+        assert!(!one.is_empty());
+    }
+
+    #[test]
+    fn stop_signals_a_process_it_is_told_about() {
+        // `stop` returning a Default (empty) report would claim success while
+        // signalling nothing.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        let running = Running {
+            processes: vec![Supervised {
+                role: Role::Hypervisor,
+                pid,
+            }],
+            transient: vec![],
+        };
+        let report = stop(&running);
+        assert!(
+            report.stopped.iter().any(|s| s.pid == pid),
+            "the signalled process is not in the report"
+        );
+        let _ = child.wait();
+    }
+
     // ---- actually spawning and killing -------------------------------
 
     /// A plan that spawns real processes, using tools every host has.
