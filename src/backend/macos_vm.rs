@@ -66,13 +66,14 @@ use objc2_virtualization::{
     VZDirectorySharingDeviceConfiguration, VZDiskImageStorageDeviceAttachment,
     VZEntropyDeviceConfiguration, VZFileHandleNetworkDeviceAttachment, VZFileSerialPortAttachment,
     VZLinuxBootLoader, VZMACAddress, VZNetworkDeviceConfiguration, VZSerialPortConfiguration,
-    VZSharedDirectory, VZSingleDirectoryShare, VZStorageDeviceConfiguration,
-    VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
-    VZVirtioEntropyDeviceConfiguration, VZVirtioFileSystemDeviceConfiguration,
-    VZVirtioNetworkDeviceConfiguration, VZVirtualMachine, VZVirtualMachineConfiguration,
-    VZVirtualMachineState,
+    VZSharedDirectory, VZSingleDirectoryShare, VZSocketDevice, VZSocketDeviceConfiguration,
+    VZStorageDeviceConfiguration, VZVirtioBlockDeviceConfiguration,
+    VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioEntropyDeviceConfiguration,
+    VZVirtioFileSystemDeviceConfiguration, VZVirtioNetworkDeviceConfiguration,
+    VZVirtioSocketConnection, VZVirtioSocketDevice, VZVirtioSocketDeviceConfiguration,
+    VZVirtualMachine, VZVirtualMachineConfiguration, VZVirtualMachineState,
 };
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -256,7 +257,22 @@ pub struct Guest {
     /// underscore keeps the dead-code lint quiet about that.
     #[cfg(unix)]
     _network_fd: Option<std::os::unix::io::OwnedFd>,
+    /// The agent connection's fd, once [`Self::connect_agent`] has
+    /// succeeded. `None` until then — and forever on images that do not
+    /// ship `rachna-agent`, which is reported, not hidden. Shared with the
+    /// api-server thread, so it holds only the fd (Send+Sync), not the
+    /// connection object.
+    agent: Arc<Mutex<Option<std::os::unix::io::OwnedFd>>>,
+    /// Keeps the vsock connection object alive; it OWNS the fd the agent
+    /// slot above dups. Main-thread only, so it is not in the Arc.
+    _agent_connection: Option<Retained<VZVirtioSocketConnection>>,
 }
+
+/// The vsock port the guest's agent listens on.
+///
+/// Host-chosen, per `01` §2.5: the guest never picks the address it is
+/// reached at, the host connects to this port.
+pub const AGENT_VSOCK_PORT: u32 = 42424;
 
 impl std::fmt::Debug for Guest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -475,6 +491,14 @@ impl Guest {
                 _network_fd = Some(fd);
             }
 
+            // The agent channel for `rachna exec`: a virtio socket device,
+            // attached unconditionally — exec is the control plane, not a
+            // network grant, so `tier = "none"` still gets it.
+            let socket_cfg = VZVirtioSocketDeviceConfiguration::new();
+            let socket_devices: Retained<NSArray<VZSocketDeviceConfiguration>> =
+                NSArray::from_retained_slice(&[Retained::into_super(socket_cfg)]);
+            config.setSocketDevices(&socket_devices);
+
             // Disks, in attachment order — the guest addresses these as
             // /dev/vda, /dev/vdb in this order, and `snapshot.rs` records
             // that order because restoring into a swapped configuration
@@ -602,6 +626,8 @@ impl Guest {
                 snapshotable,
                 #[cfg(unix)]
                 _network_fd,
+                agent: Arc::new(Mutex::new(None)),
+                _agent_connection: None,
             })
         }
     }
@@ -612,6 +638,127 @@ impl Guest {
     #[must_use]
     pub const fn can_snapshot(&self) -> bool {
         self.snapshotable
+    }
+
+    /// Connects to the guest agent on [`AGENT_VSOCK_PORT`] and stores the
+    /// connection for [`Self::agent_fd`].
+    ///
+    /// # Errors
+    ///
+    /// [`VmError::Invalid`] when the guest does not answer — which is what
+    /// an image without `rachna-agent` looks like, so the message says
+    /// that rather than reporting a bare timeout.
+    pub fn connect_agent(&mut self) -> Result<(), VmError> {
+        // The completion carries a `Retained` (not Send) plus the dup'd fd;
+        // only the raw pointer and the fd cross the channel, and the
+        // connection is rebuilt with `from_raw` on this thread, where it is
+        // stored — the retain in the block balances that from_raw.
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, i32)>();
+        self.on_queue(move |vm| {
+            // The completion block needs its own sender; the failure paths
+            // below (no device, downcast miss) use the original.
+            let block_tx = tx.clone();
+            let block = block2::RcBlock::new(
+                move |conn: *mut VZVirtioSocketConnection, err: *mut NSError| {
+                    if conn.is_null() || !err.is_null() {
+                        let _ = block_tx.send((0, -1));
+                        return;
+                    }
+                    // SAFETY: `conn` is a live object the framework handed the
+                    // completion; into_raw keeps that retain alive across the
+                    // channel, and the fd is dup'd so it survives even if the
+                    // connection object is released.
+                    let raw_fd = unsafe { conn.as_ref().map(|c| c.fileDescriptor()) };
+                    let Some(raw_fd) = raw_fd else {
+                        let _ = block_tx.send((0, -1));
+                        return;
+                    };
+                    let dup = unsafe { libc::dup(raw_fd) };
+                    // SAFETY: `conn` is a live object the framework handed the
+                    // completion; retain + into_raw moves that retain across
+                    // the channel as a plain pointer.
+                    let Some(connection) = (unsafe { Retained::retain(conn) }) else {
+                        let _ = block_tx.send((0, -1));
+                        return;
+                    };
+                    let ptr = Retained::into_raw(connection);
+                    let _ = block_tx.send((ptr as usize, dup));
+                },
+            );
+            // SAFETY: on the VM queue (`02` §6.2). The configuration attaches
+            // the device; the live VZVirtioSocketDevice is fetched from the
+            // running VM because VZVirtioSocketDeviceConfiguration has no
+            // socketDevice property in this binding — KVC setValue:forKey:
+            // throws NSUndefinedKeyException for it, and Rust cannot catch
+            // foreign exceptions, so the config object is left plain.
+            let devices = unsafe { vm.socketDevices() };
+            let Some(device) = devices.firstObject() else {
+                let _ = tx.send((0, -1));
+                return;
+            };
+            // The only socket device this configuration attaches is the
+            // virtio one, so the downcast cannot fail; a failure still
+            // reports "no answer" rather than panicking.
+            let Ok(device) = Retained::<VZSocketDevice>::downcast::<VZVirtioSocketDevice>(device)
+            else {
+                let _ = tx.send((0, -1));
+                return;
+            };
+            // SAFETY: as above; the framework copies the block.
+            unsafe {
+                device.connectToPort_completionHandler(AGENT_VSOCK_PORT, &block);
+            }
+        });
+        // Wait OUTSIDE on_queue: the completion is delivered on the VM's own
+        // queue, so blocking that queue here would deadlock it against
+        // itself.
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok((ptr, dup)) if ptr != 0 && dup >= 0 => {
+                // SAFETY: the block retained the connection and handed the
+                // pointer over exactly once; rebuilding it here transfers
+                // that retain to the main thread, where it is stored so the
+                // fd the agent slot dups stays owned.
+                let Some(connection) =
+                    (unsafe { Retained::from_raw(ptr as *mut VZVirtioSocketConnection) })
+                else {
+                    return Err(VmError::Invalid(
+                        "the guest agent connection could not be recovered".to_owned(),
+                    ));
+                };
+                // SAFETY: the block dup'd a live fd and handed it over exactly
+                // once; the raw fd is now owned here.
+                let fd = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(dup) };
+                self._agent_connection = Some(connection);
+                if let Ok(mut slot) = self.agent.lock() {
+                    *slot = Some(fd);
+                }
+                Ok(())
+            }
+            Ok(_) | Err(_) => Err(VmError::Invalid(
+                "the guest agent did not answer on the vsock port — the image \
+                 may not ship rachna-agent yet"
+                    .to_owned(),
+            )),
+        }
+    }
+
+    /// A dup of the agent connection's fd, for one `rachna exec` session.
+    ///
+    /// `None` when [`Self::connect_agent`] has not succeeded — callers
+    /// report that as "the guest agent is not connected", not as a crash.
+    #[must_use]
+    pub fn agent_fd(&self) -> Option<std::os::unix::io::OwnedFd> {
+        let slot = self.agent.lock().ok()?;
+        slot.as_ref()?.try_clone().ok()
+    }
+
+    /// A connector for the api server: a fresh agent-fd dup per call.
+    #[must_use]
+    pub fn agent_connector(
+        &self,
+    ) -> std::sync::Arc<dyn Fn() -> Option<std::os::unix::io::OwnedFd> + Send + Sync> {
+        let slot = self.agent.clone();
+        std::sync::Arc::new(move || slot.lock().ok()?.as_ref()?.try_clone().ok())
     }
 
     /// Where the guest is now.

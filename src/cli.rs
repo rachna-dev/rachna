@@ -237,6 +237,15 @@ pub enum Command {
     /// megabyte download and `00` §3.10c's principle is that a user is
     /// told what is about to happen rather than discovering it.
     Build,
+    /// `rachna exec <command>`
+    ///
+    /// Run a command inside the RUNNING environment (`00` §5.1's escape
+    /// hatch): full stdio, exit code propagated, the project's policy and
+    /// nothing more. The command runs through the guest's shell.
+    Exec { command: String },
+    /// `rachna run <name>` — run a declared `entrypoints.<name>` in the
+    /// running environment. Same channel as [`Command::Exec`].
+    Run { name: String },
     /// `rachna doctor`
     Doctor,
     /// `rachna config inspect | diff | validate`
@@ -290,6 +299,8 @@ impl Command {
             | Self::Resume { .. }
             | Self::Snapshots
             | Self::Status
+            | Self::Exec { .. }
+            | Self::Run { .. }
             | Self::Version
             | Self::Help => false,
         }
@@ -315,6 +326,8 @@ impl Command {
             Self::Snapshots => "snapshots",
             Self::Status => "status",
             Self::Build => "build",
+            Self::Exec { .. } => "exec",
+            Self::Run { .. } => "run",
             Self::Doctor => "doctor",
             Self::Config { action } => match action {
                 ConfigAction::Inspect => "config inspect",
@@ -619,6 +632,8 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         "snapshots" => expect_no_args("snapshots", rest, Command::Snapshots),
         "status" => expect_no_args("status", rest, Command::Status),
         "build" => expect_no_args("build", rest, Command::Build),
+        "exec" => parse_exec(rest),
+        "run" => parse_run(rest),
         "doctor" => expect_no_args("doctor", rest, Command::Doctor),
         "config" => parse_config(rest),
         "audit" => parse_audit(rest),
@@ -758,6 +773,41 @@ fn parse_audit(args: &[OsString]) -> Result<Command, CliError> {
         }
     }
     Ok(Command::Audit { narrow, ci })
+}
+
+/// `rachna exec <command...>` — the words joined with spaces, because the
+/// command runs through the guest's shell (`00` §5.1) and `exec npm run dev`
+/// is one line, not three arguments.
+fn parse_exec(args: &[OsString]) -> Result<Command, CliError> {
+    if args.is_empty() {
+        return Err(CliError::MissingArgument {
+            command: "exec",
+            what: "a command, as in `rachna exec \"npm run dev\"`",
+        });
+    }
+    let words: Vec<String> = args
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .ok_or(CliError::NotUtf8 { command: "exec" })
+                .map(str::to_owned)
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Command::Exec {
+        command: words.join(" "),
+    })
+}
+
+fn parse_run(args: &[OsString]) -> Result<Command, CliError> {
+    let name = args.first().ok_or(CliError::MissingArgument {
+        command: "run",
+        what: "an entrypoint name, as in `rachna run dev`",
+    })?;
+    let name = name
+        .to_str()
+        .ok_or(CliError::NotUtf8 { command: "run" })?
+        .to_owned();
+    expect_no_args("run", &args[1..], Command::Run { name })
 }
 
 fn parse_explain(args: &[OsString]) -> Result<Command, CliError> {
@@ -1106,6 +1156,8 @@ ENVIRONMENT
   snapshots                 what is parked, and what can be resumed
   status                    what is running, and what it is allowed
   build                     fetch this project's packages, host-side
+  exec <command>            run a command in the RUNNING environment
+  run <name>                run a declared entrypoints.<name> in it
   doctor                    check this host, and verify enforcement
 
 CONFIG
@@ -1593,6 +1645,41 @@ mod tests {
     }
 
     #[test]
+    fn exec_joins_its_words_into_one_shell_line() {
+        // The command runs through the guest's shell, so `exec npm run dev`
+        // is one line, not three argv entries.
+        assert_eq!(
+            command(&["rachna", "exec", "npm", "run", "dev"]),
+            Command::Exec {
+                command: "npm run dev".to_owned()
+            }
+        );
+        assert_eq!(
+            command(&["rachna", "exec", "echo \"a b\""]),
+            Command::Exec {
+                command: "echo \"a b\"".to_owned()
+            }
+        );
+        let bare = parse(&["rachna", "exec"]).expect_err("needs a command");
+        assert!(
+            matches!(&bare, CliError::MissingArgument { what, .. } if what.contains("a command")),
+            "{bare:?}"
+        );
+    }
+
+    #[test]
+    fn run_takes_exactly_one_entrypoint_name() {
+        assert_eq!(
+            command(&["rachna", "run", "dev"]),
+            Command::Run {
+                name: "dev".to_owned()
+            }
+        );
+        assert!(parse(&["rachna", "run"]).is_err());
+        assert!(parse(&["rachna", "run", "a", "b"]).is_err());
+    }
+
+    #[test]
     fn suspend_and_resume_parse_their_optional_name() {
         // `parse_named`'s match: deleting the "suspend" arm would turn every
         // `rachna suspend` into a Resume.
@@ -1636,6 +1723,18 @@ mod tests {
             (Command::Version, false),
             (Command::Help, false),
             (Command::Build, true),
+            (
+                Command::Exec {
+                    command: "true".to_owned(),
+                },
+                false,
+            ),
+            (
+                Command::Run {
+                    name: "dev".to_owned(),
+                },
+                false,
+            ),
             (Command::Doctor, true),
             (
                 Command::Config {

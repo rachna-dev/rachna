@@ -92,6 +92,8 @@ fn run(command: Command) -> ExitCode {
         Command::Snapshots => commands::snapshots(),
         Command::Status => commands::status(),
         Command::Build => commands::build(),
+        Command::Exec { command } => commands::exec(&command),
+        Command::Run { name } => commands::run(&name),
         // Everything below still needs work that has not landed. Naming them
         // individually rather than with a catch-all so adding one is a
         // compile error here, not a silently-missing verb.
@@ -352,6 +354,97 @@ mod commands {
                 ExitCode::from(FAILED)
             }
         }
+    }
+
+    /// `rachna exec <command>` — run a command in the RUNNING environment
+    /// (`00` §5.1). Talks to the supervisor's api socket, which relays to
+    /// the guest agent; stdio is streamed and the exit code propagated.
+    pub(crate) fn exec(command: &str) -> ExitCode {
+        use std::io::Write;
+
+        let context = match context() {
+            Ok(context) => context,
+            Err(why) => {
+                eprintln!("rachna: {why}");
+                return ExitCode::from(FAILED);
+            }
+        };
+        match run::already_running(&context) {
+            Ok(running) if running.is_empty() => {
+                eprintln!("rachna: nothing is running here — `rachna start` first");
+                return ExitCode::from(REFUSED);
+            }
+            Err(error) => {
+                eprintln!("rachna: {error}");
+                return ExitCode::from(FAILED);
+            }
+            Ok(_) => {}
+        }
+        let socket = context.paths().api_socket();
+        let stream = match std::os::unix::net::UnixStream::connect(&socket) {
+            Ok(stream) => stream,
+            Err(_) => {
+                eprintln!(
+                    "rachna: the running environment is not listening on {} — it was \
+                     started before exec support, or its supervisor is gone",
+                    socket.display()
+                );
+                return ExitCode::from(REFUSED);
+            }
+        };
+        let mut conn = rachna::transport::Connection::new(stream, rachna::transport::Side::Host);
+        let stdout = std::io::stdout();
+        let stderr = std::io::stderr();
+        let mut out = stdout.lock();
+        let mut err = stderr.lock();
+        let result = rachna::remote::exec(&mut conn, command, &mut |kind, bytes| match kind {
+            rachna::protocol::Kind::Stdout => {
+                let _ = out.write_all(bytes);
+                let _ = out.flush();
+            }
+            rachna::protocol::Kind::Stderr => {
+                let _ = err.write_all(bytes);
+                let _ = err.flush();
+            }
+            _ => {}
+        });
+        match result {
+            Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(FAILED)),
+            Err(error) => {
+                eprintln!("rachna: {error}");
+                ExitCode::from(FAILED)
+            }
+        }
+    }
+
+    /// `rachna run <name>` — run a declared `entrypoints.<name>` in the
+    /// running environment, via the same channel as [`Self::exec`].
+    pub(crate) fn run(name: &str) -> ExitCode {
+        let context = match context() {
+            Ok(context) => context,
+            Err(why) => {
+                eprintln!("rachna: {why}");
+                return ExitCode::from(FAILED);
+            }
+        };
+        let (_, spec) = match run::evaluate_both(&context) {
+            Ok(both) => both,
+            Err(error) => return report(&error),
+        };
+        let Some((_, command)) = spec.entrypoints.iter().find(|(n, _)| n == name) else {
+            let declared: Vec<&str> = spec.entrypoints.iter().map(|(n, _)| n.as_str()).collect();
+            eprintln!(
+                "rachna: no entrypoint `{name}` in rachna.nix (declared: {})",
+                if declared.is_empty() {
+                    "none".to_owned()
+                } else {
+                    declared.join(", ")
+                }
+            );
+            return ExitCode::from(FAILED);
+        };
+        let command = command.clone();
+        exec(&command)
     }
 
     /// `rachna start`.
@@ -836,7 +929,7 @@ mod commands {
         }
         let _ = std::fs::remove_file(rachna::supervise::held_marker(&paths));
 
-        let guest = match Guest::new(&plan) {
+        let mut guest = match Guest::new(&plan) {
             Ok(guest) => guest,
             Err(error) => {
                 eprintln!("rachna: {error}");
@@ -872,6 +965,30 @@ mod commands {
             eprintln!("rachna: {error}");
             return ExitCode::from(FAILED);
         }
+
+        // THE API SOCKET for `rachna exec`: connect to the guest agent once,
+        // then serve the project-local unix socket. A missing agent is a
+        // NOTE, not a refusal — an image that does not ship rachna-agent
+        // still boots and runs; only exec is unavailable.
+        if let Err(error) = guest.connect_agent() {
+            eprintln!("rachna: note — {error}");
+        }
+        // The api socket is served even when the agent is not connected: an
+        // exec then reports "guest agent is not connected" per request,
+        // instead of the socket being absent and exec unable to tell that
+        // apart from a supervisor that predates exec support.
+        let api_socket = paths.api_socket();
+        let connector = guest.agent_connector();
+        let _ = std::thread::Builder::new()
+            .name("rachna-api".to_owned())
+            .spawn(move || {
+                if let Err(error) = rachna::supervise::serve_api(&api_socket, connector) {
+                    eprintln!(
+                        "rachna: the api socket on {} failed: {error}",
+                        api_socket.display()
+                    );
+                }
+            });
 
         // Waits for the guest to say it is up, rather than printing
         // "started" the moment the hypervisor returns. `02` §6.3 measured a

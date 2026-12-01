@@ -119,6 +119,8 @@ objc2-virtualization = { version = "0.3.2", features = [
     "VZVirtioEntropyDeviceConfiguration",
     "VZVirtioTraditionalMemoryBalloonDeviceConfiguration",
     "VZVirtioSocketDeviceConfiguration",
+    "VZVirtioSocketDevice",
+    "VZSocketDeviceConfiguration",
     "VZVirtioSocketListener",
     "VZVirtioSocketConnection",
     "VZError",

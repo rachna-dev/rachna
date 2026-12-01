@@ -216,6 +216,7 @@ pub mod config;
 pub mod eval;
 pub mod protocol;
 pub mod reload;
+pub mod remote;
 pub mod render;
 pub mod resources;
 pub mod run;

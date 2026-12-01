@@ -41,6 +41,79 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Serves the supervisor's api socket for `rachna exec` (`00` §5.1).
+///
+/// Each connection speaks the framed protocol as [`Side::Agent`]; an `Exec`
+/// is run in the guest over a fresh dup of the agent fd, and the output and
+/// exit code stream back as frames. The api socket is a host-local unix
+/// socket, so both ends are trusted host processes — but the GUEST is still
+/// untrusted: everything coming back from it is framed and validated by the
+/// transport exactly as on the direct path.
+///
+/// `agent_fd` produces a fresh dup of the guest-agent connection per call,
+/// so concurrent `exec`s each get their own stream. When it returns `None`
+/// the CLI is told the agent is not connected, with the reason.
+#[cfg(unix)]
+pub fn serve_api(
+    socket: &Path,
+    agent_fd: std::sync::Arc<dyn Fn() -> Option<std::os::unix::io::OwnedFd> + Send + Sync>,
+) -> std::io::Result<()> {
+    use crate::protocol::{Exited, Kind};
+    use crate::transport::{Connection, Message, Side};
+
+    let listener = std::os::unix::net::UnixListener::bind(socket)?;
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let agent_fd = agent_fd.clone();
+        std::thread::spawn(move || {
+            let mut conn = Connection::new(stream, Side::Agent);
+            loop {
+                match conn.receive() {
+                    Ok(Message {
+                        kind: Kind::Exec,
+                        body,
+                    }) => {
+                        let command =
+                            String::from_utf8_lossy(body.for_diagnostics_only()).into_owned();
+                        let code = match agent_fd() {
+                            Some(fd) => {
+                                let file = std::fs::File::from(fd);
+                                let mut guest = Connection::new(file, Side::Host);
+                                // 125 is the shell convention for "the command
+                                // could not be run at all" — here: the agent
+                                // channel broke mid-exec.
+                                crate::remote::exec(&mut guest, &command, &mut |kind, bytes| {
+                                    // Relay guest output back to the CLI as frames.
+                                    let _ = conn.send(kind, bytes);
+                                })
+                                .unwrap_or(125)
+                            }
+                            None => {
+                                let _ = conn.send(
+                                    Kind::Stderr,
+                                    b"rachna: the guest agent is not connected - the \
+                                      image may not ship rachna-agent yet\n",
+                                );
+                                125
+                            }
+                        };
+                        let _ = conn.send(Kind::Exited, &Exited { code }.encode());
+                    }
+                    Ok(Message {
+                        kind: Kind::Ping, ..
+                    }) => {
+                        let _ = conn.send(Kind::Pong, &[]);
+                    }
+                    // Anything else from a host-side CLI, or a broken wire:
+                    // drop the connection.
+                    _ => break,
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
 /// How long to wait for a virtiofsd socket before giving up.
 ///
 /// `24` §6 measured a **477-second** timeout caused by a *stale* socket, which

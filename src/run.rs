@@ -1666,7 +1666,6 @@ mod tests {
     // ---- launching and stopping for real -------------------------------
 
     #[test]
-    #[test]
     fn config_file_is_the_project_dirs_rachna_nix() {
         // A Default (empty) path would make every evaluate look for a
         // nonexistent file and report the wrong thing.
