@@ -237,6 +237,17 @@ pub enum Provenance {
 }
 
 impl Provenance {
+    /// Whether `start` must build the project image before booting.
+    ///
+    /// `Base` and `Project` carry everything the config declared; the
+    /// other two mean packages are declared but no image holds them, and
+    /// booting anyway would be the silent downgrade `idea.md` §16.2
+    /// forbids — so `start` builds first (see `run::ensure_image`).
+    #[must_use]
+    pub const fn needs_build(self) -> bool {
+        matches!(self, Self::BaseNotYetBuilt | Self::ClosureBuiltButNoImage)
+    }
+
     /// What to tell the user, or nothing when there is nothing to say.
     #[must_use]
     pub const fn warning(self) -> Option<&'static str> {
@@ -261,10 +272,9 @@ impl Provenance {
             ),
             Self::BaseNotYetBuilt => Some(
                 "this project declares packages and no image is built for \
-                 them yet, so the base guest is booting WITHOUT them. Run \
-                 `rachna build` first — the packages are fetched on the \
-                 host, because a guest that could fetch its own would \
-                 escape the network policy",
+                 them yet. `rachna start` builds one automatically (fetched \
+                 on the host, because a guest that could fetch its own would \
+                 escape the network policy); `rachna build` does it up front",
             ),
         }
     }
@@ -773,6 +783,235 @@ pub fn builder_script() -> std::io::Result<BuilderScript> {
     })
 }
 
+/// Why a project image could not be built.
+#[derive(Debug)]
+pub enum BuildError {
+    /// The pinned nixpkgs could not be resolved to a store path.
+    Pin { stderr: String },
+    /// The package list could not be planned.
+    Plan(crate::closure::PlanError),
+    /// Packages with no prebuilt binary would have to compile (`06` §27:
+    /// rachna fetches, it does not compile).
+    WouldCompile(Vec<String>),
+    /// `nix build` itself failed.
+    Build { stderr: String },
+    /// The build succeeded but printed no store path.
+    NoStorePath,
+    /// The assembly script could not run or failed.
+    Assemble { why: String },
+    /// After assembly, the project image still is not there.
+    StillMissing { dir: PathBuf },
+    /// IO while recording the closure.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pin { stderr } => write!(
+                f,
+                "cannot resolve the pinned nixpkgs ({}):\n{}",
+                crate::layout::nixpkgs_flake_ref(),
+                stderr.trim()
+            ),
+            Self::Plan(why) => write!(f, "{why}"),
+            Self::WouldCompile(names) => {
+                writeln!(f, "these packages have no prebuilt binary for this system,")?;
+                writeln!(f, "so building them here would compile from source:")?;
+                for name in names {
+                    writeln!(f, "  {name}")?;
+                }
+                write!(
+                    f,
+                    "\nRachna fetches, it does not compile. Pick a package that \
+                     is cached for this system, or add a prebuilt one to your store."
+                )
+            }
+            Self::Build { stderr } => write!(f, "the build failed:\n{}", stderr.trim()),
+            Self::NoStorePath => {
+                f.write_str("the build reported success but printed no store path")
+            }
+            Self::Assemble { why } => write!(f, "the image assembly failed: {why}"),
+            Self::StillMissing { dir } => write!(
+                f,
+                "the build reported success but {} still has no kernel",
+                dir.display()
+            ),
+            Self::Io(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// Builds the guest image for this project's declared packages, host-side.
+///
+/// This is the whole of `rachna build`, in the library so that BOTH the
+/// explicit verb and `start`'s auto-build (when the config declares
+/// packages and no image carries them yet — `run::ensure_image`) run the
+/// same code. Two copies would diverge on the measured details the script
+/// and the plan carry.
+///
+/// Fetch-only: a dry run refuses any package that would compile (`06` §27).
+/// The guest never fetches — `19` §3 — so everything is resolved here on
+/// the host, against the pinned nixpkgs.
+///
+/// # Errors
+///
+/// Any step failing, with the stage named.
+pub fn build_project_image(
+    rachna_root: &Path,
+    exec: &crate::exec::ExecSpec,
+    policy: &crate::decide::Policy,
+) -> Result<Image, BuildError> {
+    use crate::closure::{spawn, usable_output, would_compile, BuildPlan};
+
+    // THE PIN, RESOLVED TO A STORE PATH. `layout` owns the full revision;
+    // `nix eval <flake>#path` turns it into a path. A download, not a
+    // build, so it is inside the fetch-only promise.
+    let pin = match spawn(
+        &[
+            "eval".into(),
+            "--raw".into(),
+            format!("{}#path", crate::layout::nixpkgs_flake_ref()).into(),
+        ],
+        &["NIX_PATH"],
+    ) {
+        Ok(output) if usable_output(output.ok, &output.stdout) => {
+            PathBuf::from(output.stdout.trim())
+        }
+        Ok(output) => {
+            return Err(BuildError::Pin {
+                stderr: output.stderr,
+            })
+        }
+        Err(why) => return Err(BuildError::Assemble { why }),
+    };
+
+    let plan = BuildPlan::for_spec(exec, &pin).map_err(BuildError::Plan)?;
+
+    // ASKED FIRST: a dry run says what WOULD be compiled, and a package
+    // with no prebuilt binary is reported rather than becoming a long wait.
+    let dry = spawn(&plan.dry_run_args(), plan.cleared_env())
+        .map_err(|why| BuildError::Assemble { why })?;
+    let to_compile = would_compile(&dry.stderr, plan.closure_key());
+    if !to_compile.is_empty() {
+        return Err(BuildError::WouldCompile(to_compile));
+    }
+
+    println!("building {} package(s)", exec.packages.len());
+    let built = match spawn(plan.args(), plan.cleared_env()) {
+        Ok(output) if output.ok => output,
+        Ok(output) => {
+            return Err(BuildError::Build {
+                stderr: output.stderr,
+            })
+        }
+        Err(why) => return Err(BuildError::Assemble { why }),
+    };
+
+    // Several paths, one per line: the expression evaluates to a LIST,
+    // because a Mac cannot build a Linux `buildEnv`. `-man`/`-doc`
+    // outputs are dropped — `nix build` prints every output of a
+    // multi-output package.
+    let store_paths: Vec<&str> = built
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !line.ends_with("-man") && !line.ends_with("-doc"))
+        .collect();
+    if store_paths.is_empty() {
+        return Err(BuildError::NoStorePath);
+    }
+
+    // RECORDED beside the image: `nix build --print-out-paths` is the only
+    // thing that knows these paths, and re-running the build to ask again
+    // would defeat the caching this exists for.
+    let dir = crate::layout::project_guest_dir(
+        rachna_root,
+        crate::layout::GUEST_VERSION,
+        host_arch(),
+        plan.closure_key(),
+    );
+    std::fs::create_dir_all(&dir).map_err(BuildError::Io)?;
+    std::fs::write(
+        crate::closure::closure_record(&dir),
+        format!("{}\n", store_paths.join("\n")),
+    )
+    .map_err(BuildError::Io)?;
+    for path in &store_paths {
+        println!("  package: {path}");
+    }
+    println!(
+        "  recorded: {}",
+        crate::closure::closure_record(&dir).display()
+    );
+
+    // AND THEN THE IMAGE, because a closure on disk is not runnable.
+    let entrypoint = exec
+        .entrypoints
+        .iter()
+        .find(|(name, _)| name == "dev")
+        .or_else(|| exec.entrypoints.first())
+        .map(|(_, command)| command.clone())
+        .unwrap_or_default();
+
+    println!("assembling the guest image");
+    let script = builder_script().map_err(BuildError::Io)?;
+    let mut builder = std::process::Command::new("bash");
+    builder
+        .arg(script.path())
+        .arg(&dir)
+        .arg(host_arch())
+        .env("RACHNA_CLOSURE", store_paths.join(" "))
+        .env("RACHNA_ENTRYPOINT", &entrypoint)
+        // `environment.variables` as NAME=value lines, PLUS one placeholder
+        // per declared `secrets` entry — never the value (`00` §3.6). One
+        // string with newlines, NOT the process environment, so a variable
+        // named like one of the script's own cannot change the assembly.
+        .env("RACHNA_VARIABLES", {
+            let mut text = exec.variables_file_text();
+            for line in crate::credential::placeholder_env_lines(policy) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+            text
+        })
+        .env("RACHNA_CLOSURE_KEY", plan.closure_key());
+    if let Some(agent) = script.prebuilt_agent(rachna_root) {
+        builder.env("RACHNA_GUEST_AGENT", agent);
+    }
+    match builder.status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            return Err(BuildError::Assemble {
+                why: format!("exit {status}"),
+            })
+        }
+        Err(error) => {
+            return Err(BuildError::Assemble {
+                why: format!("cannot run {}: {error}", script.path().display()),
+            });
+        }
+    }
+
+    println!();
+    println!("  image: {}", dir.display());
+    if entrypoint.is_empty() {
+        println!("  no entrypoint declared — `rachna start` boots a shell");
+    } else {
+        println!("  entrypoint: {entrypoint}");
+    }
+
+    // The kernel is the image's identity (see `find_for`), so re-resolve
+    // rather than trusting the script's exit status.
+    match Image::find_for(rachna_root, exec) {
+        Ok((image, Provenance::Project)) => Ok(image),
+        Ok((_, _)) | Err(_) => Err(BuildError::StillMissing { dir }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1019,6 +1258,18 @@ mod tests {
     }
 
     #[test]
+    fn provenance_decides_whether_start_must_build_first() {
+        // The pure half of auto-build-on-start: `start` must build exactly
+        // when the config declared packages and no image carries them —
+        // never for a bare config (the shared base is correct there) and
+        // never when the project image already exists.
+        assert!(!Provenance::Base.needs_build());
+        assert!(!Provenance::Project.needs_build());
+        assert!(Provenance::BaseNotYetBuilt.needs_build());
+        assert!(Provenance::ClosureBuiltButNoImage.needs_build());
+    }
+
+    #[test]
     fn a_declared_package_set_with_no_image_yet_says_so_rather_than_booting_quietly() {
         // `idea.md` §16.2 forbids a silent downgrade: the declared packages
         // are NOT there, and a user who is not told will debug a missing
@@ -1033,13 +1284,12 @@ mod tests {
         let (_, provenance) =
             Image::find_for(&root, &spec_with(&["nodejs_22"])).expect("the base image still boots");
         assert_eq!(provenance, Provenance::BaseNotYetBuilt);
+        // `start` builds in this case rather than booting the base without
+        // the declared packages — the no-silent-downgrade rule is enforced
+        // by building, not by warning.
+        assert!(provenance.needs_build());
         let warning = provenance.warning().expect("this case must warn");
         assert!(warning.contains("no image is built"), "{warning}");
-        assert!(
-            warning.contains("WITHOUT them"),
-            "say that the packages are absent, not merely that a build is \
-             pending: {warning}"
-        );
         // NAMES THE COMMAND (`00` §3.3). A warning with no action leaves
         // the user guessing what to run.
         assert!(warning.contains("rachna build"), "{warning}");

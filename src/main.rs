@@ -909,7 +909,15 @@ mod commands {
         #[cfg(target_os = "macos")]
         if !supervise {
             if let Ok((_, provenance)) = rachna::boot::Image::find_for(&context.rachna_root, exec) {
-                if let Some(warning) = provenance.warning() {
+                if provenance.needs_build() {
+                    // The supervisor will build it (`run::ensure_image`);
+                    // say so here, on the user's terminal, before the fork.
+                    eprintln!(
+                        "rachna: this project's packages are not in an image yet — \
+                         building it now, host-side (first start fetches them; \
+                         later starts are instant)"
+                    );
+                } else if let Some(warning) = provenance.warning() {
                     eprintln!("rachna: {warning}");
                 }
             }
@@ -990,33 +998,17 @@ mod commands {
         exec: &rachna::exec::ExecSpec,
     ) -> ExitCode {
         use rachna::backend::macos_vm::Guest;
-        use rachna::boot::{launch_for, provision_root, provision_state, Image};
+        use rachna::boot::{launch_for, provision_root, provision_state};
 
-        // `find_for`, not `find`: a project declaring `environment.packages`
-        // boots the image built for them. A bare spec gets the shared base,
-        // which is the common case and must not need a build.
-        let image = match Image::find_for(&context.rachna_root, exec) {
-            Ok((image, provenance)) => {
-                // RECORDED, not printed. `launch_or_supervise` already
-                // warned on the user's own terminal before forking, and
-                // printing again here put the message out TWICE on a
-                // plain `rachna start` — once to the terminal and once
-                // into `supervisor.log`, which reads as two separate
-                // problems.
-                //
-                // `idea.md` §16.2's no-silent-downgrade rule is satisfied
-                // by the pre-fork warning; this line keeps the fact in the
-                // supervisor's own log, where someone reading only that
-                // file can still see which image was booted.
-                if let Some(warning) = provenance.warning() {
-                    eprintln!("rachna: {warning}");
-                }
-                image
-            }
-            Err(error) => {
-                eprintln!("rachna: {error}");
-                return ExitCode::from(FAILED);
-            }
+        // `ensure_image`, which is `find_for` plus an auto-build: a project
+        // declaring `environment.packages` whose image is not built yet gets
+        // it built NOW, host-side, under a lock — booting the base image
+        // without the declared packages would be the silent downgrade
+        // `idea.md` §16.2 forbids. A bare spec gets the shared base, which is
+        // the common case and never builds.
+        let image = match run::ensure_image(context, policy, exec) {
+            Ok(image) => image,
+            Err(error) => return report(&error),
         };
 
         let paths = context.paths();
@@ -2177,271 +2169,27 @@ mod commands {
             Err(error) => return report(&error),
         };
 
-        // THE PIN, RESOLVED TO A STORE PATH.
-        //
-        // `context.nixpkgs` is the placeholder `<nixpkgs>` — honest about
-        // being unfinished, and useless as a `-I` value: measured, the
-        // build failed with
-        //
-        //   error: file 'nixpkgs' was not found in the Nix search path
-        //
-        // because `-I nixpkgs=<nixpkgs>` names nothing. `layout` owns the
-        // full revision, and this fetches it. The fetch is itself a
-        // download rather than a build, so it is subject to the same
-        // "never compile" promise as everything else here.
-        let pin = match nix(
-            &[
-                "eval".into(),
-                "--raw".into(),
-                format!("{}#path", rachna::layout::nixpkgs_flake_ref()).into(),
-            ],
-            &["NIX_PATH"],
-        ) {
-            Ok(output) if rachna::closure::usable_output(output.ok, &output.stdout) => {
-                PathBuf::from(output.stdout.trim())
-            }
-            Ok(output) => {
-                eprintln!(
-                    "rachna: cannot resolve the pinned nixpkgs ({}):\n{}",
-                    rachna::layout::nixpkgs_flake_ref(),
-                    output.stderr.trim()
-                );
-                return ExitCode::from(FAILED);
-            }
-            Err(why) => {
-                eprintln!("rachna: {why}");
-                return ExitCode::from(FAILED);
-            }
-        };
-
-        let plan = match rachna::closure::BuildPlan::for_spec(&exec, &pin) {
-            Ok(plan) => plan,
-            // `PlanError::Bare` is not a failure: it means the shared base
-            // image is the right one, which is the common case.
-            Err(why) => {
-                println!("{why}");
-                return ExitCode::from(OK);
-            }
-        };
-
-        // ASKED FIRST, because `06` §27 promises "a download, never a
-        // compile" and no flag can enforce it: `--max-jobs 0` refuses the
-        // `buildEnv` wrapper, which is never cached because it is unique
-        // to one package list (`26`, and the measured error is recorded in
-        // `closure.rs`). So a dry run says what WOULD be compiled, and a
-        // package that is not prebuilt is reported rather than silently
-        // becoming a long wait.
-        let dry = match nix(&plan.dry_run_args(), plan.cleared_env()) {
-            Ok(output) => output,
-            Err(why) => {
-                eprintln!("rachna: {why}");
-                return ExitCode::from(FAILED);
-            }
-        };
-        let would_compile = rachna::closure::would_compile(&dry.stderr, plan.closure_key());
-        if !would_compile.is_empty() {
-            // Separate `eprintln!`s, not one continued string. A `\`
-            // continuation in Rust keeps the NEXT line's indentation, so
-            // the measured output was
-            //
-            //   …no prebuilt binary for this                  system…
-            //
-            // with eighteen spaces mid-sentence. However this is spelled,
-            // the user reads the result.
-            eprintln!("rachna: these packages have no prebuilt binary for this system,");
-            eprintln!("so building them here would compile from source:");
-            for name in &would_compile {
-                eprintln!("  {name}");
-            }
-            eprintln!();
-            eprintln!("Rachna fetches, it does not compile. Pick a package that is");
-            eprintln!("cached for this system, or add a prebuilt one to your store.");
-            return ExitCode::from(FAILED);
+        if exec.is_bare() {
+            // Not a failure: the shared base image is the right one.
+            println!("{}", rachna::closure::PlanError::Bare);
+            return ExitCode::from(OK);
         }
 
-        println!("building {} package(s)", exec.packages.len());
-        let built = match nix(plan.args(), plan.cleared_env()) {
-            Ok(output) if output.ok => output,
-            Ok(output) => {
-                eprintln!("rachna: the build failed:\n{}", output.stderr.trim());
-                return ExitCode::from(FAILED);
-            }
-            Err(why) => {
-                eprintln!("rachna: {why}");
-                return ExitCode::from(FAILED);
-            }
-        };
-
-        // SEVERAL paths, one per line, because the expression evaluates to
-        // a LIST rather than a single `buildEnv` — which it has to, since a
-        // Mac cannot build a Linux `buildEnv` (see `closure.rs`). The
-        // merging happens inside the image, where it is just files.
-        //
-        // `-man` and `-doc` outputs are dropped here as well as in the
-        // shell script: `nix build` prints every output of a multi-output
-        // package, and a `-man` path on the guest's PATH would shadow
-        // nothing but still bloat the image.
-        let store_paths: Vec<&str> = built
-            .stdout
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .filter(|line| !line.ends_with("-man") && !line.ends_with("-doc"))
-            .collect();
-        if store_paths.is_empty() {
-            eprintln!("rachna: the build reported success but printed no store path");
-            return ExitCode::from(FAILED);
-        }
-        let store_path = store_paths.join("\n");
-
-        // RECORDED beside the image, because `nix build --print-out-paths`
-        // is the only thing that knows this path and re-running the build
-        // to ask again would defeat the caching this exists for.
-        let dir = rachna::layout::project_guest_dir(
-            &context.rachna_root,
-            rachna::layout::GUEST_VERSION,
-            rachna::boot::host_arch(),
-            plan.closure_key(),
-        );
-        if let Err(error) = std::fs::create_dir_all(&dir) {
-            eprintln!("rachna: cannot create {}: {error}", dir.display());
-            return ExitCode::from(FAILED);
-        }
-        let record = rachna::closure::closure_record(&dir);
-        if let Err(error) = std::fs::write(&record, format!("{store_path}\n")) {
-            eprintln!("rachna: cannot write {}: {error}", record.display());
-            return ExitCode::from(FAILED);
-        }
-
-        for path in &store_paths {
-            println!("  package: {path}");
-        }
-        println!("  recorded: {}", record.display());
-        // AND THEN THE IMAGE, because a closure on disk is not something a
-        // project can run. `ci/build-guest.sh` assembles a bootable root
-        // and now takes `RACHNA_CLOSURE` — so this hands it the path it
-        // just built and the entrypoint to start.
-        //
-        // Shelling out to the script rather than reimplementing it: it
-        // already carries every measured finding about what a bootable
-        // image needs — the arch-specific kernel filename, ext4 rather
-        // than busybox's ext2, the two virtiofs modules, the check that
-        // every command the init calls exists. A second assembler would
-        // be a second place for those to be forgotten.
-        println!("assembling the guest image");
-        let entrypoint = exec
-            .entrypoints
-            .iter()
-            .find(|(name, _)| name == "dev")
-            .or_else(|| exec.entrypoints.first())
-            .map(|(_, command)| command.clone())
-            .unwrap_or_default();
-
-        // The script comes from `boot::builder_script`: the repo copy in a
-        // source checkout, the EMBEDDED copy (materialised to a temp dir)
-        // in an installed binary — whose CARGO_MANIFEST_DIR is a CI runner
-        // path that does not exist on the user's machine, which is why this
-        // used to fail with "a release binary cannot do this step yet".
-        let script = match rachna::boot::builder_script() {
-            Ok(script) => script,
-            Err(error) => {
-                eprintln!("rachna: cannot prepare the image builder: {error}");
-                return ExitCode::from(FAILED);
-            }
-        };
-
-        let mut builder = std::process::Command::new("bash");
-        builder
-            .arg(script.path())
-            .arg(&dir)
-            .arg(rachna::boot::host_arch());
-        // The prebuilt agent the installer dropped in ~/.rachna/libexec, so
-        // an installed binary does not have to cross-compile the agent from
-        // a checkout it does not have.
-        if let Some(agent) = script.prebuilt_agent(&context.rachna_root) {
-            builder.env("RACHNA_GUEST_AGENT", agent);
-        }
-        let assembled = builder
-            // Space-separated for the shell, which iterates them.
-            .env("RACHNA_CLOSURE", store_paths.join(" "))
-            .env("RACHNA_ENTRYPOINT", &entrypoint)
-            // `environment.variables`, as `NAME=value` lines, PLUS one
-            // placeholder line per declared `secrets` entry — the guest
-            // gets `<NAME>=rachna-placeholder-<NAME>` (the env var keeps
-            // the app's own name) and never the value (`00` §3.6; the
-            // host-side substitution proxy is not built yet).
-            //
-            // Parsed and discarded until now, exactly as `entrypoints`
-            // was: a project could declare `NODE_ENV = "development"` and
-            // the guest never saw it. Measured — an entrypoint echoing
-            // `$GREETING` printed an empty line.
-            //
-            // One string with newlines, which the shell writes to a file
-            // the init sources. Not the process environment, because that
-            // would mean a variable named like one of `build-guest.sh`'s
-            // own (`ARCH`, `OUT`, `ROOT`) silently changing how the image
-            // is assembled. The format itself is owned by `ExecSpec`.
-            .env("RACHNA_VARIABLES", {
-                let mut text = exec.variables_file_text();
-                for line in rachna::credential::placeholder_env_lines(&policy) {
-                    text.push_str(&line);
-                    text.push('\n');
-                }
-                text
-            })
-            .env("RACHNA_CLOSURE_KEY", plan.closure_key())
-            .status();
-        match assembled {
-            Ok(status) if status.success() => {}
-            Ok(status) => {
-                eprintln!("rachna: the image build failed ({status})");
-                return ExitCode::from(FAILED);
+        // The whole build lives in the library (`boot::build_project_image`)
+        // so `start`'s auto-build runs the SAME code — two copies would
+        // diverge on the measured details (dry-run refusal, -man dropping,
+        // the embedded builder script).
+        match rachna::boot::build_project_image(&context.rachna_root, &exec, &policy) {
+            Ok(_) => {
+                println!();
+                println!("`rachna start` now boots THIS image, with your packages.");
+                ExitCode::from(OK)
             }
             Err(error) => {
-                eprintln!("rachna: cannot run {}: {error}", script.path().display());
-                return ExitCode::from(FAILED);
+                eprintln!("rachna: {error}");
+                ExitCode::from(FAILED)
             }
         }
-
-        println!();
-        println!("  image: {}", dir.display());
-        if entrypoint.is_empty() {
-            println!("  no entrypoint declared — `rachna start` boots a shell");
-        } else {
-            println!("  entrypoint: {entrypoint}");
-        }
-        println!();
-        println!("`rachna start` now boots THIS image, with your packages.");
-        ExitCode::from(OK)
-    }
-
-    /// Runs `nix` with the given arguments and cleared environment.
-    ///
-    /// One helper rather than two call sites spawning it, because the
-    /// cleared environment is security-relevant: `23` §2 found `NIX_PATH`
-    /// load-bearing, and a second spawn site is how one of them comes to
-    /// forget.
-    fn nix(args: &[std::ffi::OsString], cleared: &[&str]) -> Result<NixOutput, String> {
-        let mut command = std::process::Command::new("nix");
-        command.args(args);
-        for name in cleared {
-            command.env_remove(name);
-        }
-        let output = command
-            .output()
-            .map_err(|error| format!("could not run `nix`: {error}"))?;
-        Ok(NixOutput {
-            ok: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
-    }
-
-    /// What a `nix` invocation produced.
-    struct NixOutput {
-        ok: bool,
-        stdout: String,
-        stderr: String,
     }
 
     pub(crate) fn snapshots() -> ExitCode {
@@ -2684,7 +2432,10 @@ mod commands {
             StartError::NoConfig { .. }
             | StartError::Evaluation { .. }
             | StartError::Store { .. }
-            | StartError::Supervise(_) => ExitCode::from(FAILED),
+            | StartError::Supervise(_)
+            | StartError::Boot(_)
+            | StartError::Build(_)
+            | StartError::BuildWait { .. } => ExitCode::from(FAILED),
         }
     }
 

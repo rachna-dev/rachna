@@ -229,13 +229,13 @@ pub enum Command {
     Status,
     /// `rachna build`
     ///
-    /// Builds this project's package closure on the HOST, because the
-    /// guest cannot: `26` §6b measured `devenv shell` failing inside the
-    /// real guest at its first step, since `substituters = mkForce []`
-    /// means it has nothing to fetch from. Separate from `start` rather
-    /// than implicit in it, because a first build is a several-hundred-
-    /// megabyte download and `00` §3.10c's principle is that a user is
-    /// told what is about to happen rather than discovering it.
+    /// Builds this project's guest image on the HOST, because the guest
+    /// cannot: `26` §6b measured `devenv shell` failing inside the real
+    /// guest at its first step, since `substituters = mkForce []` means
+    /// it has nothing to fetch from. `start` does this automatically when
+    /// the config declares packages and no image carries them yet; the
+    /// explicit verb exists to pay the (fetch-only, several-hundred-MB on
+    /// a cold cache) cost up front — in CI, or before you sit down.
     Build,
     /// `rachna exec <command>`
     ///
@@ -1148,10 +1148,12 @@ ENVIRONMENT
   init [--template <url>]   write a starting rachna.nix
   start [--accept]          start or resume, then at a terminal drop you
                             into the guest shell (exit leaves it running;
-                            `rachna stop` stops it). Shows what rachna.nix
-                            permits every time; asks for `a` when the
-                            grants are new or wider. --accept is for CI
-                            only — at a terminal it is ignored, you press `a`
+                            `rachna stop` stops it). Builds the project's
+                            guest image first if rachna.nix declares
+                            packages and none is built yet. Shows what
+                            rachna.nix permits every time; asks for `a`
+                            when the grants are new or wider. --accept is
+                            for CI only — at a terminal it is ignored
   stop                      stop the environment, discarding its state
   suspend [name]            write the guest's memory to disk and stop
   resume [name]             bring a suspended environment back

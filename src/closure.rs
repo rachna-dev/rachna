@@ -337,6 +337,43 @@ pub fn usable_output(ok: bool, stdout: &str) -> bool {
     ok && !stdout.trim().is_empty()
 }
 
+/// What one `nix` invocation produced.
+#[derive(Debug)]
+pub struct NixOutput {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Runs `nix` with the given arguments and the named environment variables
+/// removed.
+///
+/// The one spawn site for BUILD-TIME `nix` invocations (moved here from the
+/// CLI so `start`'s auto-build and the explicit `build` verb share it — two
+/// spawn sites is how one of them comes to forget the cleared environment,
+/// which `23` §2 found load-bearing: `NIX_PATH` redirects every lookup).
+/// Config evaluation (`run::evaluate_both`) has its own invocation shape via
+/// `eval::Invocation` and does not go through here.
+///
+/// # Errors
+///
+/// When `nix` itself cannot be spawned.
+pub fn spawn(args: &[OsString], cleared: &[&str]) -> Result<NixOutput, String> {
+    let mut command = std::process::Command::new("nix");
+    command.args(args);
+    for name in cleared {
+        command.env_remove(name);
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("could not run `nix`: {error}"))?;
+    Ok(NixOutput {
+        ok: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
 /// What a dry run says would have to be compiled, excluding the wrapper.
 ///
 /// `nix build --dry-run` prints, on stderr:

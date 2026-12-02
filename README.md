@@ -201,7 +201,7 @@ Working today:
 | `rachna resume [name]` | bring a suspended environment back |
 | `rachna snapshots` | what is parked, and which can be resumed |
 | `rachna status` | running / suspended / stopped, and what each is allowed |
-| `rachna build` | build this project's guest image host-side from `environment.packages` — works from an installed binary too (the builder script is embedded; the guest agent is the published prebuilt one from `~/.rachna/libexec/`) |
+| `rachna build` | build this project's guest image host-side from `environment.packages`, ahead of time (CI, or before you sit down). **`start` does this automatically** when packages are declared and no image carries them yet — first start fetches, later starts are instant. Works from an installed binary too (builder script embedded; guest agent is the published prebuilt one from `~/.rachna/libexec/`) |
 | `rachna <tool> [args…]` (via a symlink named after the tool) | run an **exposed** tool in the running VM, arguments verbatim — only tools declared in `tools.expose` are proxied; the refusal names the grant that would allow it |
 
 Port forwarding and secret placeholders are live: `ports = [ { guest = 6379; host = 6379; } ]`
@@ -223,7 +223,7 @@ is the missing piece; edit the file by hand in the meantime. Also `doctor`,
 
 | Scenario | Behavior |
 |---|---|
-| `start`, nothing running, at a terminal | gate → `a` → boot → you are **in the guest shell** |
+| `start`, nothing running, at a terminal | gate → `a` → **build the project image first if `environment.packages` is declared and not built yet** → boot → you are **in the guest shell** |
 | `start`, nothing running, in CI (no TTY) | gate → `--accept` → boot → returns when the guest prints its ready marker |
 | `start`, VM already running | prints `already running`, attaches another shell to the **same** VM |
 | you type `exit` in the guest shell | back at your host prompt; **the VM keeps running** |
