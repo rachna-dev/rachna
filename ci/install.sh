@@ -185,6 +185,14 @@ else
   # image would be downloaded, unpacked, and never found.
   if curl -fsSL -o "$work/guest.tar.gz" \
        "$base/$GUEST_ARCHIVE_PREFIX-$GUEST_VERSION-$arch.tar.gz" 2>/dev/null; then
+    # The published .sha256 next to the archive, when present, verifies
+    # the DOWNLOAD; the tarball's own SHA256SUMS verify after extraction.
+    if curl -fsSL -o "$work/guest.tar.gz.sha256" \
+         "$base/$GUEST_ARCHIVE_PREFIX-$GUEST_VERSION-$arch.tar.gz.sha256" 2>/dev/null; then
+      ( cd "$work" && shasum -a 256 -c guest.tar.gz.sha256 >/dev/null ) \
+        || die "the downloaded guest image does not match its published checksum."
+      say "guest download verified"
+    fi
     mkdir -p "$guest_dir"
     tar -C "$guest_dir" -xzf "$work/guest.tar.gz"
     # The image ships its own SHA256SUMS, generated at build time.

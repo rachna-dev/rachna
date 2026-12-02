@@ -133,13 +133,19 @@ jobs:
           test -n "$version" || { echo "could not read GUEST_VERSION" >&2; exit 1; }
           name="rachna-guest-$version-${{ matrix.arch }}.tar.gz"
           tar -C out -czf "$name" Image initramfs.gz root.img SHA256SUMS
+          # A published .sha256 NEXT TO the archive, so a tap formula or
+          # installer can verify the download without unpacking it first
+          # (the tarball's own SHA256SUMS only verify after extraction).
+          shasum -a 256 "$name" > "$name.sha256"
           ls -la "$name"
           echo "GUEST_ARCHIVE=$name" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
         with:
           name: rachna-guest-${{ matrix.arch }}
-          path: ${{ env.GUEST_ARCHIVE }}
+          path: |
+            ${{ env.GUEST_ARCHIVE }}
+            ${{ env.GUEST_ARCHIVE }}.sha256
           retention-days: 14
 
   # THE REAL GUEST, which cannot be built on a Mac and can be built here.
@@ -249,12 +255,15 @@ jobs:
           tar -C pack -czf "$name" \
             Image initramfs.gz root.img cmdline SHA256SUMS
           ls -la "$name"
+          shasum -a 256 "$name" > "$name.sha256"
           echo "REAL_ARCHIVE=$name" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
         with:
           name: rachna-real-guest-${{ matrix.arch }}
-          path: ${{ env.REAL_ARCHIVE }}
+          path: |
+            ${{ env.REAL_ARCHIVE }}
+            ${{ env.REAL_ARCHIVE }}.sha256
           retention-days: 14
 
   release:
@@ -293,7 +302,9 @@ jobs:
           draft: false
           files: |
             rachna-guest-*.tar.gz
+            rachna-guest-*.tar.gz.sha256
             rachna-real-guest-*.tar.gz
+            rachna-real-guest-*.tar.gz.sha256
           body: |
             Guest images for Rachna.
 
