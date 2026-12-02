@@ -64,6 +64,8 @@ prebuilt packages rather than the NixOS system it is designed around, and
 ## Install
 
 ```sh
+brew tap rachna-dev/rachna && brew install rachna
+# or, without Homebrew:
 curl -fsSL https://raw.githubusercontent.com/rachna-dev/rachna/main/ci/install.sh | sh
 ```
 

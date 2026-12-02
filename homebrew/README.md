@@ -5,11 +5,12 @@
 scoped to `rachna-dev/rachna` only, so the repo must be created once by a
 human (or a wider token):
 
+The repo `rachna-dev/homebrew-rachna` exists and carries the current formula
+(pushed via the API with this repo's token):
+
 ```sh
-gh repo create rachna-dev/homebrew-rachna --public --description "Homebrew tap for rachna"
-mkdir -p ../homebrew-rachna/Formula
-cp homebrew/Formula/rachna.rb ../homebrew-rachna/Formula/rachna.rb
-# fill in the guest resource sha256 from the release's .sha256 asset, commit, push
+brew tap rachna-dev/rachna
+brew install rachna
 ```
 
 Then `brew tap rachna-dev/rachna && brew install rachna` works. The formula
