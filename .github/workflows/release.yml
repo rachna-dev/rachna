@@ -178,24 +178,9 @@ jobs:
 
             Without this, macOS shows **"Apple could not verify 'rachna' is
             free of malware"** and offers to move it to the Trash. The
-            process is killed before `main` runs.
-
-            Most CLI tools do not need this step — `lsd`, for instance, is
-            ad-hoc signed like `rachna` and runs straight from a download.
-            `rachna` is treated differently because it links
-            `Virtualization.framework` and claims the
-            `com.apple.security.virtualization` entitlement, which is
-            exactly the shape Gatekeeper's malware check exists to stop when
-            there is no Developer ID behind it.
-
-            That entitlement is not optional: without it
-            `VZVirtualMachine.init` throws and no VM can be created at all.
-            The release job verifies the packaged binary still carries it.
-
-            Notarizing removes the `xattr` step. It needs an Apple
-            Developer account: set the repo variable `NOTARIZE=true` and the
-            `APPLE_*` secrets (see the `notarize` job in release.yml), and the
-            release is re-signed, notarized, stapled and swapped in place.
+            process is killed before `main` runs. (`curl`-installed binaries
+            via `ci/install.sh` skip this — curl never sets the quarantine
+            flag.)
 
             ### The guest image
 

@@ -429,7 +429,7 @@ if [ -c /dev/vsock ]; then
     export RACHNA_FORWARD_PORTS
     echo "RACHNA-FORWARD: $RACHNA_FORWARD_PORTS"
   fi
-  @GUEST_AGENT@/bin/rachna-guest-agent all >/data/guest-agent.log 2>&1 &
+  @GUEST_AGENT@ all >/data/guest-agent.log 2>&1 &
   echo "RACHNA-AGENT-PID: $!"
 else
   echo "RACHNA-AGENT-ABSENT: /dev/vsock missing — exec and the interactive shell will not connect"

@@ -208,17 +208,35 @@ GUEST_E2FS=$(nix build --no-link --print-out-paths \
   "$PINNED#legacyPackages.${NIX_SYSTEM}.e2fsprogs" | grep -- '-bin$' | head -1)
 test -x "$GUEST_E2FS/bin/mke2fs" || { echo "no mke2fs in $GUEST_E2FS" >&2; exit 1; }
 
-# THE GUEST AGENT, cross-compiled for the guest's arch (guest/build-agent.nix).
-# This is the ONE thing in the image that is compiled rather than
-# substituted — a vsock listener has no prebuilt equivalent in the cache
-# (nixpkgs' socat is built without vsock; verified). The cross rustc is
-# itself a prebuilt host binary, so this runs on a Mac with no Linux builder.
-say "building the guest agent for $ARCH (cross)"
-GUEST_AGENT=$(ARCH="$ARCH" nix build --impure --no-link --print-out-paths \
-  -f "$(dirname "$0")/../guest/build-agent.nix")
-test -x "$GUEST_AGENT/bin/rachna-guest-agent" || {
-  echo "no rachna-guest-agent in $GUEST_AGENT" >&2; exit 1;
-}
+# THE GUEST AGENT, normally cross-compiled for the guest's arch
+# (guest/build-agent.nix). This is the ONE thing in the image that is
+# compiled rather than substituted — a vsock listener has no prebuilt
+# equivalent in the cache (nixpkgs' socat is built without vsock; verified).
+# The cross rustc is itself a prebuilt host binary, so this runs on a Mac
+# with no Linux builder.
+#
+# BUT an INSTALLED rachna binary has no source checkout, so `rachna build`
+# passes a PREBUILT agent (published as a per-arch release asset and
+# installed to ~/.rachna/libexec/) via RACHNA_GUEST_AGENT. The agent is a
+# static musl binary, so it needs no closure copied beside it — which is
+# also why the prebuilt path skips the store-path handling below.
+if [ -n "${RACHNA_GUEST_AGENT:-}" ]; then
+  test -x "$RACHNA_GUEST_AGENT" || {
+    echo "RACHNA_GUEST_AGENT is not an executable: $RACHNA_GUEST_AGENT" >&2
+    exit 1
+  }
+  GUEST_AGENT=""                 # not a store path: nothing for path-info to copy
+  GUEST_AGENT_BIN="$RACHNA_GUEST_AGENT"
+  say "using the prebuilt guest agent: $GUEST_AGENT_BIN"
+else
+  say "building the guest agent for $ARCH (cross)"
+  GUEST_AGENT=$(ARCH="$ARCH" nix build --impure --no-link --print-out-paths \
+    -f "$(dirname "$0")/../guest/build-agent.nix")
+  GUEST_AGENT_BIN="$GUEST_AGENT/bin/rachna-guest-agent"
+  test -x "$GUEST_AGENT_BIN" || {
+    echo "no rachna-guest-agent in $GUEST_AGENT" >&2; exit 1;
+  }
+fi
 
 # EVERY fetched package must be a GUEST-arch Linux binary, or `nix build`
 # silently gave us the host's build — which fails at boot with no useful
@@ -251,6 +269,13 @@ for path in $PACKAGE_PATHS $GUEST_E2FS $GUEST_AGENT; do
     exit 1
   }
 done
+# The agent itself when it came prebuilt (a file, not a store path, so the
+# loop above never saw it). Same check: a host-arch agent fails at boot with
+# no useful message.
+file "$GUEST_AGENT_BIN" | grep -qE "$want" || {
+  echo "$GUEST_AGENT_BIN is not an $ARCH Linux ELF — wrong agent fetched" >&2
+  exit 1
+}
 
 WORK=$(mktemp -d)
 # `chmod -R u+w` before the delete: `cp -a` preserves the nix store's
@@ -492,8 +517,12 @@ if [ -n "$RACHNA_DEMO" ]; then
   : > "$ROOT/etc/rachna-demo"
 fi
 
+# The agent lands at ONE in-image path regardless of where it came from
+# (store path or prebuilt file), so the init's @GUEST_AGENT@ is always the
+# binary itself, not a directory.
+GUEST_AGENT_PATH=/opt/rachna/rachna-guest-agent
 sed -e "s|@POSTGRES@|$POSTGRES|g" -e "s|@NODE@|$NODE|g" -e "s|@E2FS@|$GUEST_E2FS|g" \
-  -e "s|@CLOSURE@|$RACHNA_CLOSURE|g" -e "s|@GUEST_AGENT@|$GUEST_AGENT|g" \
+  -e "s|@CLOSURE@|$RACHNA_CLOSURE|g" -e "s|@GUEST_AGENT@|$GUEST_AGENT_PATH|g" \
   "$(dirname "$0")/../guest/aarch64-init.sh" > "$ROOT/init"
 # CHECKED HERE, because a syntax error in the guest's init is a kernel
 # panic three minutes into a boot ("Attempted to kill init"), with the
@@ -578,6 +607,7 @@ test -x "$ROOT/nix/store/$(basename "$GUEST_E2FS")/bin/mke2fs" || {
 
 chmod +x "$ROOT/init"
 cp "$(dirname "$0")/../guest/todos.js" "$ROOT/opt/rachna/todos.js"
+install -m 0755 "$GUEST_AGENT_BIN" "$ROOT$GUEST_AGENT_PATH"
 
 say "building the initramfs"
 INITRAMFS="$WORK/initramfs"

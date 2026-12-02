@@ -377,8 +377,10 @@ mod commands {
             "{\n",
             "  # What is IN the environment. Any nixpkgs name works, and\n",
             "  # Nix checks them against the pinned revision — not Rachna.\n",
-            "  # Declaring none gives you the base guest, which already has\n",
-            "  # devenv, git, ripgrep, fd, jq, fzf, neovim and tmux.\n",
+            "  # Declaring none gives you the base guest: busybox plus the\n",
+            "  # rachna agent, nothing else. Tools come from THIS list —\n",
+            "  # e.g. [ \"devenv\" \"git\" \"ripgrep\" \"fzf\" ] — fetched host-side\n",
+            "  # into a project image by `rachna build`.\n",
             "  environment.packages = [ ];\n",
             "\n",
             "  # What it is ALLOWED to do. `none` = no network device at all\n",
@@ -2335,25 +2337,31 @@ mod commands {
             .map(|(_, command)| command.clone())
             .unwrap_or_default();
 
-        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/build-guest.sh");
-        if !script.is_file() {
-            // FAILED, not UNIMPLEMENTED: the `commands` module's
-            // `UNIMPLEMENTED` is `cfg(not(macos))`-gated and this command
-            // runs on both platforms. It is also the right code — the
-            // feature exists, this checkout just does not carry the
-            // script, which is a failure rather than a gap.
-            eprintln!(
-                "rachna: cannot find {} — assembling an image needs the \
-                 source checkout, so a release binary cannot do this step yet",
-                script.display()
-            );
-            return ExitCode::from(FAILED);
-        }
+        // The script comes from `boot::builder_script`: the repo copy in a
+        // source checkout, the EMBEDDED copy (materialised to a temp dir)
+        // in an installed binary — whose CARGO_MANIFEST_DIR is a CI runner
+        // path that does not exist on the user's machine, which is why this
+        // used to fail with "a release binary cannot do this step yet".
+        let script = match rachna::boot::builder_script() {
+            Ok(script) => script,
+            Err(error) => {
+                eprintln!("rachna: cannot prepare the image builder: {error}");
+                return ExitCode::from(FAILED);
+            }
+        };
 
-        let assembled = std::process::Command::new("bash")
-            .arg(&script)
+        let mut builder = std::process::Command::new("bash");
+        builder
+            .arg(script.path())
             .arg(&dir)
-            .arg(rachna::boot::host_arch())
+            .arg(rachna::boot::host_arch());
+        // The prebuilt agent the installer dropped in ~/.rachna/libexec, so
+        // an installed binary does not have to cross-compile the agent from
+        // a checkout it does not have.
+        if let Some(agent) = script.prebuilt_agent(&context.rachna_root) {
+            builder.env("RACHNA_GUEST_AGENT", agent);
+        }
+        let assembled = builder
             // Space-separated for the shell, which iterates them.
             .env("RACHNA_CLOSURE", store_paths.join(" "))
             .env("RACHNA_ENTRYPOINT", &entrypoint)
@@ -2390,7 +2398,7 @@ mod commands {
                 return ExitCode::from(FAILED);
             }
             Err(error) => {
-                eprintln!("rachna: cannot run {}: {error}", script.display());
+                eprintln!("rachna: cannot run {}: {error}", script.path().display());
                 return ExitCode::from(FAILED);
             }
         }

@@ -24,6 +24,13 @@ class Rachna < Formula
       url "https://github.com/rachna-dev/rachna/releases/download/v#{version}/rachna-guest-#{GUEST_VERSION}-aarch64.tar.gz"
       # sha256 filled in from the release's .sha256 asset at tap-update time
     end
+
+    # The prebuilt guest agent, so `rachna build` (project images from
+    # `environment.packages`) works without a source checkout.
+    resource "agent" do
+      url "https://github.com/rachna-dev/rachna/releases/download/v#{version}/rachna-guest-agent-#{GUEST_VERSION}-aarch64"
+      # sha256 filled in from the release's .sha256 asset at tap-update time
+    end
   end
 
   on_intel do
@@ -47,6 +54,17 @@ class Rachna < Formula
       # verify against the published SHA256SUMS shipped inside the tarball
       system "shasum", "-a", "256", "-c", "SHA256SUMS"
       cp %w[Image initramfs.gz root.img SHA256SUMS], guest_dir
+    end
+
+    # The agent goes where `rachna build` looks for it:
+    # ~/.rachna/libexec/rachna-guest-agent-<arch>
+    agent_dir = Pathname.new(Dir.home)/".rachna/libexec"
+    unless (agent_dir/"rachna-guest-agent-aarch64").exist?
+      resource("agent").stage do
+        agent_dir.mkpath
+        cp "rachna-guest-agent-#{GUEST_VERSION}-aarch64",
+           agent_dir/"rachna-guest-agent-aarch64"
+      end
     end
   end
 

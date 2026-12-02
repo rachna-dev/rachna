@@ -685,6 +685,94 @@ pub fn provision_root(image: &Image, paths: &ProjectPaths) -> Result<PathBuf, st
     Ok(target)
 }
 
+// The image-assembly script and its two repo-relative companions, embedded
+// so an INSTALLED binary can assemble a project image. The script references
+// `$(dirname "$0")/../guest/…`, so the materialised layout has to keep the
+// `ci/` + `guest/` shape — a drift guard test below asserts the embedded
+// copies are byte-identical to the repo files.
+const BUILD_GUEST_SH: &str = include_str!("../ci/build-guest.sh");
+const AARCH64_INIT_SH: &str = include_str!("../guest/aarch64-init.sh");
+const TODOS_JS: &str = include_str!("../guest/todos.js");
+
+/// A runnable copy of `ci/build-guest.sh`.
+///
+/// From a source checkout the repo's own script is used. From an installed
+/// binary — where `env!("CARGO_MANIFEST_DIR")` names a CI runner path that
+/// does not exist on the user's machine — the embedded copies are written
+/// to a temp dir in the same `ci/` + `guest/` layout, and the temp dir is
+/// removed when this value is dropped.
+#[derive(Debug)]
+pub struct BuilderScript {
+    path: PathBuf,
+    materialized: Option<PathBuf>,
+}
+
+impl BuilderScript {
+    /// The script to run with `bash`.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The prebuilt guest agent for this host's arch, when the installer
+    /// put one in `<rachna_root>/libexec/` — handed to the script as
+    /// `RACHNA_GUEST_AGENT` so it does not have to cross-compile the agent
+    /// from a source checkout it does not have.
+    #[must_use]
+    pub fn prebuilt_agent(&self, rachna_root: &Path) -> Option<PathBuf> {
+        let candidate = rachna_root
+            .join("libexec")
+            .join(format!("rachna-guest-agent-{}", host_arch()));
+        candidate.is_file().then_some(candidate)
+    }
+}
+
+impl Drop for BuilderScript {
+    fn drop(&mut self) {
+        if let Some(dir) = self.materialized.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Writes the embedded builder files into `dir` in the layout the script
+/// expects (`ci/build-guest.sh`, `guest/aarch64-init.sh`, `guest/todos.js`)
+/// and returns the script path.
+fn materialize_builder(dir: &Path) -> std::io::Result<PathBuf> {
+    let ci = dir.join("ci");
+    let guest = dir.join("guest");
+    std::fs::create_dir_all(&ci)?;
+    std::fs::create_dir_all(&guest)?;
+    std::fs::write(ci.join("build-guest.sh"), BUILD_GUEST_SH)?;
+    std::fs::write(guest.join("aarch64-init.sh"), AARCH64_INIT_SH)?;
+    std::fs::write(guest.join("todos.js"), TODOS_JS)?;
+    Ok(ci.join("build-guest.sh"))
+}
+
+/// Resolves the image-assembly script, preferring the source checkout.
+///
+/// # Errors
+///
+/// The underlying IO error when the embedded copies cannot be written.
+pub fn builder_script() -> std::io::Result<BuilderScript> {
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/build-guest.sh");
+    if dev.is_file() {
+        return Ok(BuilderScript {
+            path: dev,
+            materialized: None,
+        });
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("rachna-builder-{}-{nanos}", std::process::id()));
+    let path = materialize_builder(&dir)?;
+    Ok(BuilderScript {
+        path,
+        materialized: Some(dir),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1590,6 +1678,90 @@ mod tests {
             b"rebuilt-root",
             "a rebuilt image in the same directory did not refresh the root"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_embedded_builder_copies_match_the_repo_files() {
+        // include_str! reads at compile time; this fails the build-time
+        // embedding if someone edits the script without a rebuild seeing
+        // it — the same drift-guard shape as the nixpkgs-rev test in
+        // layout.rs.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(
+            BUILD_GUEST_SH,
+            std::fs::read_to_string(root.join("ci/build-guest.sh")).expect("script"),
+            "embedded ci/build-guest.sh drifted from the repo copy"
+        );
+        assert_eq!(
+            AARCH64_INIT_SH,
+            std::fs::read_to_string(root.join("guest/aarch64-init.sh")).expect("init"),
+            "embedded guest/aarch64-init.sh drifted from the repo copy"
+        );
+        assert_eq!(
+            TODOS_JS,
+            std::fs::read_to_string(root.join("guest/todos.js")).expect("todos"),
+            "embedded guest/todos.js drifted from the repo copy"
+        );
+    }
+
+    #[test]
+    fn a_materialized_builder_keeps_the_layout_the_script_relative_refs_need() {
+        // The script resolves `$(dirname "$0")/../guest/aarch64-init.sh` and
+        // `…/todos.js`, so the temp layout must be `ci/` + `guest/`, not a
+        // flat dir. An installed binary that flattens it gets a script that
+        // cannot find its own init and fails three minutes into a boot.
+        let dir = scratch("builder");
+        let script = materialize_builder(&dir).expect("materialize");
+        assert!(script.ends_with("ci/build-guest.sh"));
+        assert_eq!(
+            std::fs::read_to_string(script.parent().expect("ci").join("build-guest.sh"))
+                .expect("script readable"),
+            BUILD_GUEST_SH
+        );
+        let guest = dir.join("guest");
+        assert!(
+            guest.join("aarch64-init.sh").is_file(),
+            "the script's ../guest/aarch64-init.sh must resolve"
+        );
+        assert!(
+            guest.join("todos.js").is_file(),
+            "the script's ../guest/todos.js must resolve"
+        );
+        // And the rendered init's agent path is the binary itself, matching
+        // the GUEST_AGENT_PATH the script substitutes.
+        assert!(BUILD_GUEST_SH.contains("GUEST_AGENT_PATH=/opt/rachna/rachna-guest-agent"));
+        assert!(AARCH64_INIT_SH.contains("@GUEST_AGENT@ all"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builder_script_prefers_the_checkout_and_falls_back_to_the_embedded_copy() {
+        // In a test build CARGO_MANIFEST_DIR is the repo, so the dev path is
+        // taken; the materialized fallback is what an installed binary hits
+        // (its CARGO_MANIFEST_DIR is a CI runner path that does not exist).
+        let script = builder_script().expect("script");
+        assert!(script.path().is_file());
+        assert!(
+            script.materialized.is_none(),
+            "a source checkout must use the repo script, not a temp copy"
+        );
+    }
+
+    #[test]
+    fn the_prebuilt_agent_is_found_under_libexec_only_when_present() {
+        let root = scratch("agent");
+        let script = builder_script().expect("script");
+        assert_eq!(
+            script.prebuilt_agent(&root),
+            None,
+            "no libexec dir means no agent, not an error"
+        );
+        let libexec = root.join("libexec");
+        std::fs::create_dir_all(&libexec).expect("libexec");
+        let agent = libexec.join(format!("rachna-guest-agent-{}", host_arch()));
+        std::fs::write(&agent, b"ELF").expect("agent");
+        assert_eq!(script.prebuilt_agent(&root), Some(agent));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

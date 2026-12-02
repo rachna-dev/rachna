@@ -139,6 +139,25 @@ jobs:
           shasum -a 256 "$name" > "$name.sha256"
           ls -la "$name"
           echo "GUEST_ARCHIVE=$name" >> "$GITHUB_ENV"
+          echo "GUEST_VERSION_NAME=$version" >> "$GITHUB_ENV"
+
+      # THE GUEST AGENT AS A STANDALONE ASSET. `ci/build-guest.sh` normally
+      # cross-compiles it from the source checkout, but an INSTALLED rachna
+      # binary has no checkout, so `rachna build` (project images from
+      # `environment.packages`) needs a prebuilt agent per arch — installed
+      # to ~/.rachna/libexec/ by ci/install.sh. Same nix expression the
+      # image build uses, so the two cannot drift.
+      - name: build the guest agent for installed binaries
+        run: |
+          agent=$(ARCH=${{ matrix.arch }} nix build --impure --no-link \
+            --print-out-paths -f guest/build-agent.nix)
+          test -x "$agent/bin/rachna-guest-agent" \
+            || { echo "no agent binary in $agent" >&2; exit 1; }
+          name="rachna-guest-agent-$GUEST_VERSION_NAME-${{ matrix.arch }}"
+          install -m 0755 "$agent/bin/rachna-guest-agent" "$name"
+          shasum -a 256 "$name" > "$name.sha256"
+          ls -la "$name"
+          echo "AGENT_ASSET=$name" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -146,6 +165,8 @@ jobs:
           path: |
             ${{ env.GUEST_ARCHIVE }}
             ${{ env.GUEST_ARCHIVE }}.sha256
+            ${{ env.AGENT_ASSET }}
+            ${{ env.AGENT_ASSET }}.sha256
           retention-days: 14
 
   # THE REAL GUEST, which cannot be built on a Mac and can be built here.
@@ -303,6 +324,7 @@ jobs:
           files: |
             rachna-guest-*.tar.gz
             rachna-guest-*.tar.gz.sha256
+            rachna-guest-agent-*
             rachna-real-guest-*.tar.gz
             rachna-real-guest-*.tar.gz.sha256
           body: |

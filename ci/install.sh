@@ -219,6 +219,38 @@ else
   fi
 fi
 
+# ---- the prebuilt guest agent ---------------------------------------------
+#
+# `rachna build` (project images from `environment.packages`) assembles the
+# image via the embedded copy of ci/build-guest.sh, which normally
+# cross-compiles the guest agent from a source checkout. An installed binary
+# has no checkout, so it uses THIS prebuilt agent instead. Without it,
+# `rachna build` can only run from a source checkout.
+
+libexec_dir="$HOME/.rachna/libexec"
+agent="$libexec_dir/rachna-guest-agent-$arch"
+if [ -x "$agent" ]; then
+  say "guest agent already present"
+else
+  if curl -fsSL -o "$work/agent" \
+       "$base/rachna-guest-agent-$GUEST_VERSION-$arch" 2>/dev/null; then
+    if curl -fsSL -o "$work/agent.sha256" \
+         "$base/rachna-guest-agent-$GUEST_VERSION-$arch.sha256" 2>/dev/null; then
+      expected=$(awk '{print $1}' "$work/agent.sha256")
+      actual=$(shasum -a 256 "$work/agent" | awk '{print $1}')
+      [ "$expected" = "$actual" ] \
+        || die "the downloaded guest agent does not match its published checksum."
+      say "guest agent verified"
+    fi
+    mkdir -p "$libexec_dir"
+    install -m 0755 "$work/agent" "$agent"
+    say "installed the prebuilt guest agent (used by rachna build)"
+  else
+    printf '  no prebuilt guest agent published for this release;\n'
+    printf '  rachna build will need a source checkout to cross-compile it.\n'
+  fi
+fi
+
 # ---- tell them what to do next -------------------------------------------
 
 case ":$PATH:" in
@@ -237,5 +269,11 @@ cat <<'NEXT'
     cd ~/my-project
     rachna init        # writes rachna.nix, which grants nothing by default
     rachna start       # shows what it may do, then waits for you to accept
+
+  Add tools to the environment (any nixpkgs name) in rachna.nix:
+
+    environment.packages = [ "devenv" "ripgrep" "fzf" ];
+    rachna build       # assembles a project image with them (needs Nix)
+    rachna start
 
 NEXT
