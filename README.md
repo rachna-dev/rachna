@@ -179,18 +179,73 @@ version, so two people with the same `rachna.nix` get the same machine.
 
 ## Commands
 
-| | |
+Working today:
+
+| Command | What it does |
 |---|---|
-| `rachna init` | write a starter `rachna.nix` |
-| `rachna start` | show the grants, wait for `a`, boot the VM |
-| `rachna status` | running, suspended, or stopped — and what is parked |
+| `rachna init` | write a starter `rachna.nix` (defaults to `network.allow = [ "cache.nixos.org:443" ]`) |
+| `rachna start` | show the grants every time, wait for `a` (or `--accept` in CI), boot the VM **if not already running**, then at a terminal drop you into the guest shell |
+| `rachna exec <cmd>` | run a command in the **running** VM; stdout/stderr stream to your terminal, exit code propagates |
+| `rachna run <name>` | run a declared `entrypoints.<name>` in the running VM |
+| `rachna stop` | graceful shutdown (guest init unmounts + syncs), then discard state |
 | `rachna suspend [name]` | write the guest's memory to disk and stop |
 | `rachna resume [name]` | bring a suspended environment back |
 | `rachna snapshots` | what is parked, and which can be resumed |
-| `rachna stop` | tear it down |
+| `rachna status` | running / suspended / stopped, and what each is allowed |
+| `rachna build` | build this project's guest image host-side from `environment.packages` |
+
+Parsed but not built yet (they say so and refuse, rather than pretending):
+`allow` / `revoke` / `expose` / `unexpose` / `add package` / `port` / `set` /
+`secret` — these edit `rachna.nix`, and the comment-preserving editor they need
+is the missing piece; edit the file by hand in the meantime. Also `doctor`,
+`config inspect|diff|validate`, `audit`, `explain`, and the tool shims
+(`rachna <tool>` proxying into the guest).
+
+## What happens in which scenario
+
+| Scenario | Behavior |
+|---|---|
+| `start`, nothing running, at a terminal | gate → `a` → boot → you are **in the guest shell** |
+| `start`, nothing running, in CI (no TTY) | gate → `--accept` → boot → returns when the guest prints its ready marker |
+| `start`, VM already running | prints `already running`, attaches another shell to the **same** VM |
+| you type `exit` in the guest shell | back at your host prompt; **the VM keeps running** |
+| you close the terminal that started it | SIGHUP → supervisor shuts the VM down **gracefully** |
+| `exec` / `run`, VM not running | `nothing is running here — rachna start first` (exit 77) |
+| `exec` in the first seconds after `start` | retried until the guest agent channel is up (up to ~15s), then runs |
+| `stop` | asks the supervisor gracefully first, signals only what survives |
+| `rachna.nix` edited while running | **not hot-reloaded** — `stop` + `start` re-runs the gate; new/wider grants ask again |
+| guest edits its own `rachna.nix` | possible (workspace is rw; the exclusion is advisory), but it changes nothing until the host re-reads it at the next `start` — the guest is never the authority |
 
 Suspend and resume are measured at **1.3s** and **0.8s** for a ~128 MiB snapshot
 of a guest running Postgres and Node. A suspended project costs no vCPU.
+
+## How it fits together
+
+```
+you                      rachna (host binary)                 guest VM
+│                              │                                  │
+│  rachna start ─────────────► │ gate: print grants, wait for `a` │
+│                              │ spawn supervisor (holds the VM)  │
+│                              │   supervisor: VZ VM + api.sock   │
+│                              │        │ connect vsock 42424/42425 ▼
+│                              │        │              rachna-guest-agent (in image)
+│                              │        │                ├─ 42424: framed exec protocol
+│                              │        │                └─ 42425: pty login shell per conn
+│  ◄── in the guest shell ◄────┼── api.sock ◄─ Shell frames ◄──────┘
+│  (exit → VM stays up)        │
+│                              │
+│  rachna exec "cmd" ────────► │ api.sock ── Exec frame ──► agent ──► sh -c "cmd"
+│  ◄── streamed output + code ─┘ ◄── Stdout/Stderr/Exited frames ◄─┘
+│
+│  rachna stop ──────────────► │ request file → supervisor → guest init syncs → VM dies
+│
+└── terminal closes ─────────► SIGHUP → same graceful shutdown as `stop`
+
+host policy (deny-by-default) is enforced ON THE HOST, never trusted to the
+guest: network frames cross an L2 broker on a socketpair (allowlist or no NIC
+at all), fs is virtiofs mounts only, env vars are injected by name, .git is
+tamper-checked at start/stop.
+```
 
 ## Where things live
 
