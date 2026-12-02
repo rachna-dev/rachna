@@ -124,7 +124,8 @@ fn run(command: Command) -> ExitCode {
 /// because a terminal left in cbreak after `rachna start` returns is a
 /// broken shell. rustix's termios is safe Rust, so this needs no `unsafe`
 /// (which this crate denies outside the VZ binding).
-#[cfg(unix)]
+/// macOS only: its sole user is `attach_shell`, which is macOS-only.
+#[cfg(target_os = "macos")]
 struct RawMode {
     // A dup of fd 0, owned — holding a BorrowedFd would borrow `stdin`,
     // which the shell relay then needs to move into its forwarder thread.
@@ -132,7 +133,7 @@ struct RawMode {
     original: rustix::termios::Termios,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 impl RawMode {
     fn enter() -> std::io::Result<Self> {
         use rustix::termios::{
@@ -155,7 +156,7 @@ impl RawMode {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 impl Drop for RawMode {
     fn drop(&mut self) {
         use rustix::termios::{tcsetattr, OptionalActions};
