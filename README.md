@@ -201,7 +201,7 @@ Working today:
 | `rachna resume [name]` | bring a suspended environment back |
 | `rachna snapshots` | what is parked, and which can be resumed |
 | `rachna status` | running / suspended / stopped, and what each is allowed |
-| `rachna build` | build this project's guest image host-side from `environment.packages` |
+| `rachna build` | build this project's guest image host-side from `environment.packages` — works from an installed binary too (the builder script is embedded; the guest agent is the published prebuilt one from `~/.rachna/libexec/`) |
 | `rachna <tool> [args…]` (via a symlink named after the tool) | run an **exposed** tool in the running VM, arguments verbatim — only tools declared in `tools.expose` are proxied; the refusal names the grant that would allow it |
 
 Port forwarding and secret placeholders are live: `ports = [ { guest = 6379; host = 6379; } ]`
@@ -229,7 +229,7 @@ is the missing piece; edit the file by hand in the meantime. Also `doctor`,
 | you type `exit` in the guest shell | back at your host prompt; **the VM keeps running** |
 | you close the terminal that started it | SIGHUP → supervisor shuts the VM down **gracefully** |
 | `exec` / `run`, VM not running | `nothing is running here — rachna start first` (exit 77) |
-| `exec` in the first seconds after `start` | retried until the guest agent channel is up (up to ~15s), then runs |
+| `exec` in the first seconds after `start` | retried until the guest agent channel is up (up to ~45s, covering the 30s agent-connect budget), then runs |
 | `stop` | asks the supervisor gracefully first, signals only what survives |
 | `rachna.nix` edited while running | **detected, never auto-applied** — `status` shows `⚠ rachna.nix changed since start (…) — restart to apply`; a widening change makes the restart's gate ask again |
 | guest edits its own `rachna.nix` | possible (workspace is rw; the exclusion is advisory), but it changes nothing until the host re-reads it at the next `start` — the guest is never the authority |
