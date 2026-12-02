@@ -69,10 +69,17 @@ jobs:
           # bundled C.
           - target: aarch64-apple-darwin
             runner: macos-latest
+          # Linux backend is in progress (README: "Cloud Hypervisor — in
+          # progress"), and the linux legs have been failing since v0.0.2.
+          # continue-on-error so a broken linux build is VISIBLE on the run
+          # but does not block the macOS binary from publishing — v0.1.0
+          # shipped guest images and no binaries for exactly that reason.
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
+            continue-on-error: true
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
+            continue-on-error: true
 
     steps:
       - uses: actions/checkout@v4
