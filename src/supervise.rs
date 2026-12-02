@@ -38,6 +38,7 @@
 use crate::layout::ProjectPaths;
 use core::fmt;
 use std::ffi::OsString;
+#[cfg(target_os = "macos")]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -243,7 +244,7 @@ fn relay_shell(
 /// The request a forward listener sends the supervisor when a host client
 /// connects: which GUEST port to reach, and where to send the resulting
 /// vsock fd (or `None` when the guest refused).
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 pub type ForwardRequest = (
     u32,
     std::sync::mpsc::Sender<Option<std::os::unix::io::OwnedFd>>,
@@ -260,7 +261,7 @@ pub type ForwardRequest = (
 /// Binding is host-local loopback only: a forwarded port is reachable
 /// from this machine, never from the network, which is the whole point of
 /// the grant being a number and not an interface.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 pub fn forward_listener(
     host_port: u16,
     guest_port: u16,
@@ -295,7 +296,7 @@ pub fn forward_listener(
 
 /// Pumps bytes from `from` to `to` until EOF or error. The two directions
 /// of a forwarded connection each run one of these on its own thread.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn pump_bytes<F, T>(mut from: F, mut to: T)
 where
     F: Read + Send + 'static,

@@ -677,9 +677,30 @@ fn secret_grants(root: &Object, grants: &mut Vec<Grant>, errors: &mut Vec<Config
         None,
         errors,
         |element, at, errors| match element.as_str() {
-            Some(name) => grants.push(Grant::Secret {
-                name: name.to_owned(),
-            }),
+            Some(name) => {
+                // The name is the ENV VAR the application reads
+                // (`secrets = [ "GITHUB_TOKEN" ]` -> the guest gets
+                // `GITHUB_TOKEN=<placeholder>`), so it must be a legal env
+                // name — not a rachna-namespaced one. The app should not
+                // have to know it is running under rachna.
+                let valid = !name.is_empty()
+                    && name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if valid {
+                    grants.push(Grant::Secret {
+                        name: name.to_owned(),
+                    });
+                } else {
+                    errors.push(ConfigError::WrongType {
+                        at: at.to_owned(),
+                        expected: "an environment variable name ([A-Za-z_][A-Za-z0-9_]*)",
+                        found: "a string that is not a valid env var name",
+                    });
+                }
+            }
             None => errors.push(ConfigError::WrongType {
                 at: at.to_owned(),
                 expected: "a string",

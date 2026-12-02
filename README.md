@@ -202,8 +202,10 @@ Working today:
 Port forwarding and secret placeholders are live: `ports = [ { guest = 6379; host = 6379; } ]`
 binds **127.0.0.1** on the host and relays to the guest over vsock (no host
 network device, so it works on a stock Mac with no root); a declared
-`secret <name>` gives the guest `RACHNA_SECRET_<NAME>=rachna-placeholder-<name>`
-— never the value. The host-side proxy that would substitute the real value
+`secrets = [ "GITHUB_TOKEN" ]` gives the guest
+`GITHUB_TOKEN=rachna-placeholder-GITHUB_TOKEN` — the env var keeps the
+application's own name; only the placeholder value carries the rachna
+marker, and never the real value. The host-side proxy that would substitute the real value
 on the way out (`00` §3.6) is **not built yet**.
 
 Parsed but not built yet (they say so and refuse, rather than pretending):

@@ -1185,7 +1185,7 @@ PERMISSIONS  (every one of these edits rachna.nix; there is no
   add package <name>        add a package to the environment
   port <number>             forward a port
   set <path> <value>        set an option, e.g. set resources.memory 8GB
-  secret <name>             declare a credential placeholder
+  secret <NAME>             declare a credential placeholder: the guest\n                            gets <NAME>=rachna-placeholder-<NAME>
 
 AUDIT
   audit [--narrow] [--ci]   find unused and over-broad grants

@@ -297,22 +297,30 @@ mod commands {
     /// Reports [`tap::Capability::Unknown`] rather than guessing, which
     /// `tap.rs` treats as a refusal — the same direction as
     /// `enforcement::Outcome::Inconclusive`.
+    // A REAL probe, not a hardcoded answer. The old `Present` was a
+    // silent lie: `02` §7 measured VZ networking needing no
+    // privileges, but nobody wrote the code, and a project with
+    // `tier = "allowlist"` then "worked" with no interface at all.
+    //
+    // Host-mediated networking needs exactly two things, both
+    // probed here: a socketpair for the guest side
+    // (`VZFileHandleNetworkDeviceAttachment`) and a /dev/bpf device
+    // for the WAN side. Both need no privileges on macOS (`02` §7).
+    //
+    // `#[cfg]` SPLIT, not `if cfg!(...)`: `cfg!` is a runtime bool, so the
+    // macOS arm still has to COMPILE on Linux — and `backend::macos_vm`
+    // does not exist there, which is exactly how the Linux CI legs broke
+    // while the local (macOS) gate stayed green.
+    #[cfg(target_os = "macos")]
     fn detect_tap() -> tap::Capability {
-        if cfg!(target_os = "macos") {
-            // A REAL probe, not a hardcoded answer. The old `Present` was a
-            // silent lie: `02` §7 measured VZ networking needing no
-            // privileges, but nobody wrote the code, and a project with
-            // `tier = "allowlist"` then "worked" with no interface at all.
-            //
-            // Host-mediated networking needs exactly two things, both
-            // probed here: a socketpair for the guest side
-            // (`VZFileHandleNetworkDeviceAttachment`) and a /dev/bpf device
-            // for the WAN side. Both need no privileges on macOS (`02` §7).
-            return match rachna::backend::macos_vm::probe_network() {
-                Ok(()) => tap::Capability::Present,
-                Err(why) => tap::Capability::Unknown { why },
-            };
+        match rachna::backend::macos_vm::probe_network() {
+            Ok(()) => tap::Capability::Present,
+            Err(why) => tap::Capability::Unknown { why },
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn detect_tap() -> tap::Capability {
         tap::Capability::Unknown {
             why: "rachna-netd is not built yet (15 §7 item 8)".to_owned(),
         }
@@ -1565,6 +1573,10 @@ mod commands {
     /// mtime+len as the change detector. Cheap, and the only thing it
     /// misses is a rewrite with identical size inside mtime resolution —
     /// acceptable because the marker is advisory, never applied.
+    ///
+    /// macOS only because its only caller is the supervisor hold loop,
+    /// which exists only where the VM lives in-process (`02` §6).
+    #[cfg(target_os = "macos")]
     fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
         std::fs::metadata(path)
             .ok()
@@ -1630,6 +1642,11 @@ mod commands {
         }
     }
 
+    // macOS only: it re-executes `start --supervise` and the supervisor
+    // holds the VZ guest in-process (`02` §6). The constants it uses are
+    // cfg-gated too, so the function must be as well — otherwise the
+    // Linux build fails on names that do not exist there.
+    #[cfg(target_os = "macos")]
     fn spawn_supervisor(context: &run::Context, accepted: bool) -> ExitCode {
         use rachna::supervise::{self, Role, Running, Supervised};
 
@@ -2319,10 +2336,10 @@ mod commands {
             .env("RACHNA_CLOSURE", store_paths.join(" "))
             .env("RACHNA_ENTRYPOINT", &entrypoint)
             // `environment.variables`, as `NAME=value` lines, PLUS one
-            // placeholder line per declared `secret <name>` — the guest
-            // gets `RACHNA_SECRET_<NAME>=rachna-placeholder-<name>` and
-            // never the value (`00` §3.6; the host-side substitution
-            // proxy that would swap it on the way out is not built yet).
+            // placeholder line per declared `secrets` entry — the guest
+            // gets `<NAME>=rachna-placeholder-<NAME>` (the env var keeps
+            // the app's own name) and never the value (`00` §3.6; the
+            // host-side substitution proxy is not built yet).
             //
             // Parsed and discarded until now, exactly as `entrypoints`
             // was: a project could declare `NODE_ENV = "development"` and
