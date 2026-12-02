@@ -187,7 +187,7 @@ Working today:
 
 | Command | What it does |
 |---|---|
-| `rachna init` | write a starter `rachna.nix` (defaults to `network.allow = [ "cache.nixos.org:443" ]`) |
+| `rachna init` | write a starter `rachna.nix` — `tier = "none"` with the `cache.nixos.org:443` grant present but commented (an enforced allowlist needs root on macOS, so the default must boot on a stock Mac) |
 | `rachna start` | show the grants every time, wait for `a` (or `--accept` in CI), boot the VM **if not already running**, then at a terminal drop you into the guest shell |
 | `rachna exec <cmd>` | run a command in the **running** VM; stdout/stderr stream to your terminal, exit code propagates |
 | `rachna run <name>` | run a declared `entrypoints.<name>` in the running VM |
@@ -197,13 +197,20 @@ Working today:
 | `rachna snapshots` | what is parked, and which can be resumed |
 | `rachna status` | running / suspended / stopped, and what each is allowed |
 | `rachna build` | build this project's guest image host-side from `environment.packages` |
+| `rachna <tool> [args…]` (via a symlink named after the tool) | run an **exposed** tool in the running VM, arguments verbatim — only tools declared in `tools.expose` are proxied; the refusal names the grant that would allow it |
+
+Port forwarding and secret placeholders are live: `ports = [ { guest = 6379; host = 6379; } ]`
+binds **127.0.0.1** on the host and relays to the guest over vsock (no host
+network device, so it works on a stock Mac with no root); a declared
+`secret <name>` gives the guest `RACHNA_SECRET_<NAME>=rachna-placeholder-<name>`
+— never the value. The host-side proxy that would substitute the real value
+on the way out (`00` §3.6) is **not built yet**.
 
 Parsed but not built yet (they say so and refuse, rather than pretending):
 `allow` / `revoke` / `expose` / `unexpose` / `add package` / `port` / `set` /
 `secret` — these edit `rachna.nix`, and the comment-preserving editor they need
 is the missing piece; edit the file by hand in the meantime. Also `doctor`,
-`config inspect|diff|validate`, `audit`, `explain`, and the tool shims
-(`rachna <tool>` proxying into the guest).
+`config inspect|diff|validate`, `audit`, `explain`.
 
 ## What happens in which scenario
 
@@ -217,7 +224,7 @@ is the missing piece; edit the file by hand in the meantime. Also `doctor`,
 | `exec` / `run`, VM not running | `nothing is running here — rachna start first` (exit 77) |
 | `exec` in the first seconds after `start` | retried until the guest agent channel is up (up to ~15s), then runs |
 | `stop` | asks the supervisor gracefully first, signals only what survives |
-| `rachna.nix` edited while running | **not hot-reloaded** — `stop` + `start` re-runs the gate; new/wider grants ask again |
+| `rachna.nix` edited while running | **detected, never auto-applied** — `status` shows `⚠ rachna.nix changed since start (…) — restart to apply`; a widening change makes the restart's gate ask again |
 | guest edits its own `rachna.nix` | possible (workspace is rw; the exclusion is advisory), but it changes nothing until the host re-reads it at the next `start` — the guest is never the authority |
 
 Suspend and resume are measured at **1.3s** and **0.8s** for a ~128 MiB snapshot
@@ -234,12 +241,16 @@ you                      rachna (host binary)                 guest VM
 │                              │        │ connect vsock 42424/42425 ▼
 │                              │        │              rachna-guest-agent (in image)
 │                              │        │                ├─ 42424: framed exec protocol
-│                              │        │                └─ 42425: pty login shell per conn
+│                              │        │                ├─ 42425: pty login shell per conn
+│                              │        │                └─ 40000+port: forwarder per granted port
+│                              │        │                     (→ 127.0.0.1:port inside the VM)
 │  ◄── in the guest shell ◄────┼── api.sock ◄─ Shell frames ◄──────┘
 │  (exit → VM stays up)        │
 │                              │
 │  rachna exec "cmd" ────────► │ api.sock ── Exec frame ──► agent ──► sh -c "cmd"
 │  ◄── streamed output + code ─┘ ◄── Stdout/Stderr/Exited frames ◄─┘
+│
+│  app on host 127.0.0.1:6379 ► │ listener ── vsock 46379 ──► forwarder ──► guest :6379
 │
 │  rachna stop ──────────────► │ request file → supervisor → guest init syncs → VM dies
 │
