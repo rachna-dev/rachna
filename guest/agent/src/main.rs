@@ -212,7 +212,7 @@ fn serve_shell_connection(conn_fd: RawFd) -> i32 {
             libc::setsid();
             // Make the pty slave the controlling terminal so job control
             // (Ctrl-C, Ctrl-Z) reaches the shell, not nothing.
-            libc::ioctl(slave, libc::TIOCSCTTY.into(), 0 as libc::c_ulong);
+            libc::ioctl(slave, tiocsctty(), 0 as libc::c_ulong);
             libc::dup2(slave, 0);
             libc::dup2(slave, 1);
             libc::dup2(slave, 2);
@@ -286,6 +286,21 @@ fn relay(a: RawFd, b: RawFd) -> std::io::Result<()> {
             }
         }
     }
+}
+
+/// `TIOCSCTTY` as the ioctl argument type. On macOS the constant is a
+/// `c_int` and the cast is real; on Linux it is already `c_ulong`, where
+/// `.into()` would be a useless conversion that clippy denies — the two
+/// targets genuinely disagree, so the conversion is cfg-split rather
+/// than silenced.
+#[cfg(target_os = "macos")]
+fn tiocsctty() -> libc::c_ulong {
+    libc::TIOCSCTTY as libc::c_ulong
+}
+
+#[cfg(not(target_os = "macos"))]
+fn tiocsctty() -> libc::c_ulong {
+    libc::TIOCSCTTY
 }
 
 /// Reaps finished children without blocking the accept loop.
