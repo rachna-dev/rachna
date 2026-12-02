@@ -2690,8 +2690,6 @@ mod commands {
 
     #[cfg(test)]
     mod tests {
-        use super::*;
-
         #[test]
         fn the_retry_window_covers_the_agent_connect_budget() {
             // `Guest::connect_port` retries for 30s, so a shorter exec

@@ -168,8 +168,11 @@ file. `source = "~/.gitconfig"` is refused rather than silently widened to
 looks) instead.
 
 Every field is optional. An empty `rachna.nix` is valid and gives you the base
-guest, which ships `devenv`, `direnv`, `git`, `fzf`, `ripgrep`, `fd`, `jq`,
-`neovim` and `tmux` — a shell worth being in, with no language runtime.
+guest — busybox plus the rachna agent, fetched prebuilt (measured live: the
+published stand-in has no `devenv` on PATH). Anything else comes from
+`environment.packages = [ "devenv" "ripgrep" … ]`, fetched host-side into the
+project's own image; `devenv` is also baked into the real NixOS guest
+(`RACHNA_GUEST=real`, built and published but not yet booted).
 
 `environment.packages` takes **any nixpkgs attribute name**, and Rachna does not
 check the list: Nix does, against the pinned revision, and it gives a better
