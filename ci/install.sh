@@ -187,9 +187,14 @@ else
        "$base/$GUEST_ARCHIVE_PREFIX-$GUEST_VERSION-$arch.tar.gz" 2>/dev/null; then
     # The published .sha256 next to the archive, when present, verifies
     # the DOWNLOAD; the tarball's own SHA256SUMS verify after extraction.
-    if curl -fsSL -o "$work/guest.tar.gz.sha256" \
+    if curl -fsSL -o "$work/guest.sha256" \
          "$base/$GUEST_ARCHIVE_PREFIX-$GUEST_VERSION-$arch.tar.gz.sha256" 2>/dev/null; then
-      ( cd "$work" && shasum -a 256 -c guest.tar.gz.sha256 >/dev/null ) \
+      # Compare hashes directly: the published file names the ORIGINAL
+      # archive, but the download is saved as guest.tar.gz, so `shasum -c`
+      # would look for a file that does not exist under that name.
+      expected=$(awk '{print $1}' "$work/guest.sha256")
+      actual=$(shasum -a 256 "$work/guest.tar.gz" | awk '{print $1}')
+      [ "$expected" = "$actual" ] \
         || die "the downloaded guest image does not match its published checksum."
       say "guest download verified"
     fi
