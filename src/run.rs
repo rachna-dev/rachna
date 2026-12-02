@@ -1027,9 +1027,12 @@ mod tests {
     }
 
     #[test]
-    fn a_forwarded_port_needs_the_capability_even_when_sealed() {
-        // `16` §5.3 is about the VM not BOOTING, and a port needs the tap
-        // whatever the tier says about outbound hosts.
+    fn a_forwarded_port_starts_even_when_sealed_and_without_the_tap() {
+        // CORRECTED IN PLACE: this test used to assert a forwarded port
+        // needs the tap capability. Forwarding is host-loopback -> vsock ->
+        // guest-loopback now, so it needs no host network device and a
+        // sealed project with a port starts on a capability-less host —
+        // enforced by the host binding 127.0.0.1 only.
         let policy = policy(
             Tier::None,
             vec![Grant::Port {
@@ -1037,20 +1040,17 @@ mod tests {
                 host: 3000,
             }],
         );
-        assert!(
-            check(
-                &policy,
-                &tap::Capability::Missing {
-                    helper: PathBuf::from("/x")
-                },
-                Approval::Approved,
-                History::Fresh,
-                None,
-                false,
-            )
-            .is_err(),
-            "a sealed project with a forwarded port was allowed to start"
-        );
+        check(
+            &policy,
+            &tap::Capability::Missing {
+                helper: PathBuf::from("/x"),
+            },
+            Approval::Approved,
+            History::Fresh,
+            None,
+            false,
+        )
+        .expect("a forwarded port must not require the tap");
     }
 
     #[test]

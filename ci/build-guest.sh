@@ -405,13 +405,15 @@ chmod +w "$ROOT/bin/busybox"
   # the deciding risk for the Windows backend and `02` §6 records "no disk
   # images attached, all benchmarks were RAM-only" — and it is the number
   # that decides whether editing a project over the mount is usable.
+  # `nc` is for services a project runs inside the guest to be reachable
+  # through a forwarded port (the forwarder relays to 127.0.0.1:<port>).
   # `udhcpc` is for the eth0 DHCP block in the init: the network broker
   # answers DHCP itself, and with tier = "none" no device exists so the
   # call is skipped — but the applet must be linked either way.
   for c in sh mount umount echo cat ls sleep poweroff mkdir chown su id ps \
            grep env ln date head tail cut printf touch ip ifconfig hostname \
            mke2fs mkfs.ext2 blkid sync halt reboot insmod lsmod find uname stat df \
-           ps tr wc timeout kill dd time rm udhcpc; do
+           ps tr wc timeout kill dd time rm udhcpc sed nc; do
     ln -sf busybox "bin/$c"
   done )
 

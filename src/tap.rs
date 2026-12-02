@@ -190,12 +190,15 @@ impl core::error::Error for Unenforceable {}
 /// declare 1–2 hosts) is not the only case.
 #[must_use]
 pub fn needs_tap(tier: Tier, forwarded_ports: usize) -> Option<Wanted> {
-    if forwarded_ports > 0 {
-        // Checked first because `16` §5.3's measurement is about the VM not
-        // booting, and a forwarded port needs the tap whatever the tier says
-        // about outbound hosts.
-        return Some(Wanted::ForwardedPort);
-    }
+    // Forwarded ports do NOT need the tap, and this is the measured
+    // correction of the earlier claim: forwarding is host-loopback ->
+    // vsock -> guest-loopback (`boot::forward_parameters` puts the guest
+    // ports on the kernel cmdline, the agent relays on vsock), so no host
+    // network device is involved and the grant is enforceable on a stock
+    // Mac with no root. The tap is needed only for the outbound
+    // allowlist, where the broker reads the guest's frames on the data
+    // path.
+    let _ = forwarded_ports;
     if tier.permits_any_network() {
         return Some(Wanted::NetworkAllowlist);
     }
@@ -299,15 +302,17 @@ mod tests {
     }
 
     #[test]
-    fn a_forwarded_port_needs_the_tap_even_when_the_tier_denies_outbound() {
-        // `16` §5.3's measurement is that the VM does not BOOT, and a
-        // forwarded port needs the tap whatever the tier says about
-        // outbound hosts. A check that only looked at the tier would let a
-        // sealed-with-a-port project reach the hypervisor's own error.
-        assert_eq!(needs_tap(Tier::None, 1), Some(Wanted::ForwardedPort));
-        assert!(
-            check(Tier::None, 1, &Capability::Missing { helper: helper() }).is_err(),
-            "a sealed project with a forwarded port was allowed to start"
+    fn a_forwarded_port_does_not_need_the_tap_even_when_the_tier_denies_outbound() {
+        // CORRECTED IN PLACE: this test used to assert the opposite, on
+        // the reasoning that forwarding went through the tap. It does not
+        // anymore — forwarding is host-loopback -> vsock -> guest-loopback,
+        // so a sealed-with-a-port project starts on a host with no tap
+        // capability, and the grant is enforced by binding 127.0.0.1 only.
+        assert_eq!(needs_tap(Tier::None, 1), None);
+        assert_eq!(
+            check(Tier::None, 1, &Capability::Missing { helper: helper() }),
+            Ok(()),
+            "a forwarded port must not require the network tap"
         );
     }
 
@@ -418,18 +423,29 @@ mod tests {
     }
 
     #[test]
-    fn a_forwarded_port_refusal_names_ports_not_the_allowlist() {
-        // The message must name what is in the user's config. Telling
-        // someone whose `ports` declaration caused this to remove
-        // `isolation.network.allow` would send them to edit the wrong line.
-        let text = check(Tier::None, 1, &Capability::Missing { helper: helper() })
-            .expect_err("must refuse")
-            .to_string();
-        assert!(text.contains("a forwarded port"), "{text}");
-        assert!(text.contains("ports"), "{text}");
+    fn a_forwarded_port_never_produces_a_tap_refusal() {
+        // CORRECTED IN PLACE: this test used to assert a `ports` grant with
+        // no tap capability is REFUSED with a message naming `ports`. That
+        // was the tap-based forwarding design; forwarding is now
+        // host-loopback -> vsock -> guest-loopback and needs no tap, so a
+        // port grant is enforceable everywhere and produces no refusal at
+        // all. What still must hold: the ALLOWLIST refusal names the
+        // allowlist, not ports.
+        assert_eq!(
+            check(Tier::None, 1, &Capability::Missing { helper: helper() }),
+            Ok(())
+        );
+        let text = check(
+            Tier::Allowlist,
+            0,
+            &Capability::Missing { helper: helper() },
+        )
+        .expect_err("an allowlist without the tap must refuse")
+        .to_string();
+        assert!(text.contains("allowlist"), "{text}");
         assert!(
-            !text.contains("isolation.network.allow"),
-            "a port problem blamed the allowlist: {text}"
+            !text.contains("ports"),
+            "an allowlist problem blamed ports: {text}"
         );
     }
 
