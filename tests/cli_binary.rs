@@ -472,6 +472,41 @@ fn every_start_prints_the_access_summary_even_when_approved() {
 }
 
 #[test]
+fn exec_without_a_running_environment_refuses_with_a_defined_code() {
+    // Kills the `exec_line -> Default::default()` mutant: Default would
+    // exit 0 silently, which is the one answer `exec` must never give when
+    // nothing is running — a script reading rc 0 would believe the command
+    // ran.
+    let dir = std::env::temp_dir().join(format!("rachna-exec-refuse-{}", std::process::id()));
+    let home = dir.join("home");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&home).expect("scratch dirs");
+
+    let binary = env!("CARGO_BIN_EXE_rachna");
+    let output = Command::new(binary)
+        .args(["exec", "true"])
+        .current_dir(&dir)
+        .env("HOME", &home)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("the binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(77),
+        "exec with nothing running must refuse with 77, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("nothing is running here"),
+        "the refusal must say why: {stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn start_returns_rather_than_blocking_forever() {
     // THE property, and it is not obvious. A VZ guest lives inside the
     // process that created it (`02` §6), so the first wiring of `start`

@@ -463,6 +463,20 @@ mod commands {
         format!("'{}'", word.replace('\'', "'\\''"))
     }
 
+    /// How long `exec`/attach retry the supervisor's 125 + "not
+    /// connected" answer. Must cover the agent-connect budget (30s in
+    /// `Guest::connect_port`) plus margin — measured: with a 15s window, an
+    /// exec right after a cold boot could give up while the vsock connect
+    /// was still retrying, which read as "the image does not ship the
+    /// agent" on an image that ships it.
+    const RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(45);
+
+    /// `now + RETRY_WINDOW`, extracted so a mutation on the `+` is pinned
+    /// by a unit test rather than only reachable through real timing.
+    fn retry_deadline(now: std::time::Instant) -> std::time::Instant {
+        now + RETRY_WINDOW
+    }
+
     fn exec_line(command: &str) -> ExitCode {
         use std::io::Write;
 
@@ -488,12 +502,7 @@ mod commands {
         // The api socket is bound before the guest's agent is connected, so
         // an exec in the first moments of a `start` gets 125 + "not
         // connected". Retry that specific answer; anything else is final.
-        // The window must cover the supervisor's agent-connect budget
-        // (30s in `Guest::connect_port`) plus margin — measured: with a 15s
-        // window, an exec right after a cold boot could give up while the
-        // vsock connect was still retrying, which read as "the image does
-        // not ship the agent" on an image that ships it.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        let deadline = retry_deadline(std::time::Instant::now());
         loop {
             let stream = match std::os::unix::net::UnixStream::connect(&socket) {
                 Ok(stream) => stream,
@@ -552,7 +561,11 @@ mod commands {
     /// Boots nothing itself: the caller has already ensured the environment
     /// is up. `exit`/Ctrl-D ends the shell and returns to the host prompt
     /// with the environment still running; `rachna stop` stops it.
-    #[cfg(unix)]
+    // macOS only: its only caller is the cfg(macos) block in
+    // `launch_or_supervise` (the supervisor holds the VM in-process there).
+    // Gating it keeps the Linux mutation sweep from counting mutants in
+    // code Linux can never reach as "missed".
+    #[cfg(target_os = "macos")]
     pub(crate) fn attach_shell(context: &run::Context) -> ExitCode {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
@@ -561,11 +574,10 @@ mod commands {
         // The api socket is bound before the guest finishes booting, so the
         // first Shell can land while the shell channel is still connecting
         // (the supervisor answers 125 + "not connected" in that window).
-        // Retry that specific answer for up to 45s — the agent-connect
-        // budget is 30s (`Guest::connect_port`), so 15s could expire first
-        // on a cold boot. Anything else is final.
+        // Retry that specific answer for the shared window (see
+        // [`retry_deadline`]); anything else is final.
         let raw = crate::RawMode::enter().ok();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        let deadline = retry_deadline(std::time::Instant::now());
         loop {
             let stream = match UnixStream::connect(&socket) {
                 Ok(stream) => stream,
@@ -2678,6 +2690,22 @@ mod commands {
 
     #[cfg(test)]
     mod tests {
+        use super::*;
+
+        #[test]
+        fn the_retry_window_covers_the_agent_connect_budget() {
+            // `Guest::connect_port` retries for 30s, so a shorter exec
+            // window would give up while the connect is still in flight
+            // (measured on a cold boot). The `+` mutant flips the deadline
+            // into the past; this pins both.
+            let now = std::time::Instant::now();
+            assert!(retry_deadline(now) > now, "deadline must be in the future");
+            assert!(
+                RETRY_WINDOW >= std::time::Duration::from_secs(30),
+                "retry window {RETRY_WINDOW:?} must cover the 30s connect budget"
+            );
+        }
+
         use super::*;
 
         // `main.rs` HAD NO UNIT TESTS, and mutation testing found ~68
