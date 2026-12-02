@@ -1749,6 +1749,24 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_materialized_builder_removes_its_temp_dir() {
+        // The temp dir holds the only copy of the builder script for an
+        // installed binary; leaking it per `rachna build` would litter
+        // TMPDIR. (A surviving cargo-mutants mutant here — drop replaced
+        // with () — is what this test exists to kill.)
+        let dir = scratch("builder-drop");
+        let script_path = materialize_builder(&dir).expect("materialize");
+        let builder = BuilderScript {
+            path: script_path,
+            materialized: Some(dir.clone()),
+        };
+        assert!(dir.is_dir());
+        drop(builder);
+        assert!(!dir.is_dir(), "the materialised builder dir survived Drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_prebuilt_agent_is_found_under_libexec_only_when_present() {
         let root = scratch("agent");
         let script = builder_script().expect("script");
