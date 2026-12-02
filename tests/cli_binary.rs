@@ -296,15 +296,28 @@ fn init_writes_a_config_that_is_valid_and_denies_by_default() {
     assert!(!text.trim().is_empty(), "rachna.nix is empty");
 
     // DENY BY DEFAULT, which is the product's central claim (`00` §1): the
-    // starter config must grant nothing EXCEPT the Nix binary cache — a
-    // guest that cannot reach cache.nixos.org cannot fetch any package it
-    // was not baked with, and "installs nothing" is a confusing failure.
-    // The assertion is the narrowest possible grant, not "no network": an
-    // `init` that wrote a permissive config would hand every new project
-    // access nobody asked for.
+    // starter config must grant NOTHING active. The default tier is `none`
+    // (no network device at all) because an enforced `allowlist` needs root
+    // on macOS (/dev/bpf) and Rachna refuses to start with a policy it
+    // cannot enforce — an allowlist default made the first `rachna start`
+    // fail on every stock Mac. The binary-cache grant is still there but
+    // COMMENTED, with the reason next to it: a guest that cannot reach
+    // cache.nixos.org cannot fetch any package it was not baked with, and
+    // "installs nothing" is a confusing failure — but it must be a choice
+    // the user makes, not the default they are stuck on.
     assert!(
-        text.contains("network.allow = [ \"cache.nixos.org:443\" ]"),
-        "the starter config must allow only the binary cache: {text}"
+        text.contains("tier = \"none\";"),
+        "the starter config must default to tier none (boots on a stock Mac): {text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|l| l.trim_start().starts_with("network.allow")),
+        "the starter config must not ACTIVATE any network grant: {text}"
+    );
+    assert!(
+        text.contains("# network.allow = [ \"cache.nixos.org:443\" ];"),
+        "the starter config should still show the cache grant, commented: {text}"
     );
     assert!(
         !text.contains("network.allow = [ \"*\"") && !text.contains("tier = \"open\""),
@@ -334,9 +347,17 @@ fn init_writes_a_config_that_is_valid_and_denies_by_default() {
         // The keys the parser reads, in the shape it expects. A template
         // that evaluates to the wrong SHAPE fails at `start` instead, where
         // the message is about a config the user did not write.
-        for key in ["tier", "profile", "network", "environment"] {
+        // `network` is deliberately NOT required: the starter config's only
+        // network line is the commented cache grant (an active allowlist
+        // default refuses to boot on a stock Mac), so the evaluated config
+        // has no network key and the parser must default it.
+        for key in ["tier", "profile", "environment"] {
             assert!(json.contains(key), "{key} missing from {json}");
         }
+        assert!(
+            !json.contains("\"network\""),
+            "the starter config must not evaluate to an active network block: {json}"
+        );
     } else {
         println!("SKIP: no `nix`, so the template is checked as text only");
     }
@@ -400,16 +421,15 @@ fn every_start_prints_the_access_summary_even_when_approved() {
     //   so `start` refuses before the gate and every assertion below
     //   describes output that was never produced.
     //
-    // Switching the grant to a mount while leaving `tier = "allowlist"`
-    // fixed neither test. The init template sets that tier, so it has to be
-    // replaced rather than appended to.
+    // The init template already ships `tier = "none"` (an allowlist default
+    // refuses to boot on a stock Mac), so the only edit needed is to swap
+    // the commented cache grant for a real mount grant.
     std::fs::write(
         &config,
-        text.replace("tier = \"allowlist\";", "tier = \"none\";")
-            .replace(
-                "network.allow = [ \"cache.nixos.org:443\" ];",
-                "network.allow = [ ];\n  filesystem.mounts = [ { source = \"/tmp\"; } ];",
-            ),
+        text.replace(
+            "# network.allow = [ \"cache.nixos.org:443\" ];",
+            "filesystem.mounts = [ { source = \"/tmp\"; } ];",
+        ),
     )
     .expect("widen");
 

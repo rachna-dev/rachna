@@ -338,14 +338,16 @@ mod commands {
             eprintln!("rachna: {} already exists", file.display());
             return ExitCode::from(REFUSED);
         }
-        // The secure configuration is the one you get by writing nothing
-        // (`19` §4.5): deleting a line makes the environment stricter, not
-        // looser. The one deliberate exception is the Nix binary cache —
-        // without `cache.nixos.org:443` a guest cannot fetch any package it
-        // was not baked with, and "installs nothing" is a confusing
-        // failure. Packages are still FETCHED ON THE HOST by `rachna
-        // build`; this grant only covers nix commands run inside the
-        // guest.
+        // The default must BOOT on a stock machine. `tier = "allowlist"`
+        // cannot be enforced on macOS without root: the network broker's
+        // WAN side needs a /dev/bpf device, which is root-only there, and
+        // Rachna refuses to start with a policy it cannot enforce — so an
+        // allowlist default made the first `rachna start` fail with
+        // "this host cannot enforce it" on every non-root Mac (measured).
+        // Hence `tier = "none"` out of the box, with the cache grant left
+        // COMMENTED and the reason spelled out next to it. Packages are
+        // still fetched on the HOST by `rachna build` either way; the grant
+        // only covers nix commands run inside the guest.
         //
         // FLAT, not nested under `isolation`, and the difference is a real
         // gap rather than a style choice.
@@ -379,12 +381,16 @@ mod commands {
             "  # devenv, git, ripgrep, fd, jq, fzf, neovim and tmux.\n",
             "  environment.packages = [ ];\n",
             "\n",
-            "  # What it is ALLOWED to do.\n",
-            "  tier = \"allowlist\";\n",
+            "  # What it is ALLOWED to do. `none` = no network device at all\n",
+            "  # (deny-by-default is structural). `allowlist` enforces a list on\n",
+            "  # the data path — but on macOS that needs root (/dev/bpf), so a\n",
+            "  # stock Mac cannot enforce it and refuses to start with it.\n",
+            "  tier = \"none\";\n",
             "  profile = \"development\";\n",
             "  # The Nix binary cache, so `nix` inside the guest can fetch\n",
-            "  # packages. Remove this line to run fully offline.\n",
-            "  network.allow = [ \"cache.nixos.org:443\" ];\n",
+            "  # packages. Uncomment to allow it — needs root on macOS (see\n",
+            "  # above), works unprivileged on Linux.\n",
+            "  # network.allow = [ \"cache.nixos.org:443\" ];\n",
             "}\n",
         );
         match std::fs::write(&file, template) {
