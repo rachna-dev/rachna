@@ -487,9 +487,13 @@ mod commands {
         let socket = context.paths().api_socket();
         // The api socket is bound before the guest's agent is connected, so
         // an exec in the first moments of a `start` gets 125 + "not
-        // connected". Retry that specific answer briefly; anything else is
-        // final.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        // connected". Retry that specific answer; anything else is final.
+        // The window must cover the supervisor's agent-connect budget
+        // (30s in `Guest::connect_port`) plus margin — measured: with a 15s
+        // window, an exec right after a cold boot could give up while the
+        // vsock connect was still retrying, which read as "the image does
+        // not ship the agent" on an image that ships it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
         loop {
             let stream = match std::os::unix::net::UnixStream::connect(&socket) {
                 Ok(stream) => stream,
@@ -557,9 +561,11 @@ mod commands {
         // The api socket is bound before the guest finishes booting, so the
         // first Shell can land while the shell channel is still connecting
         // (the supervisor answers 125 + "not connected" in that window).
-        // Retry that specific answer for up to ~15s; anything else is final.
+        // Retry that specific answer for up to 45s — the agent-connect
+        // budget is 30s (`Guest::connect_port`), so 15s could expire first
+        // on a cold boot. Anything else is final.
         let raw = crate::RawMode::enter().ok();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
         loop {
             let stream = match UnixStream::connect(&socket) {
                 Ok(stream) => stream,
