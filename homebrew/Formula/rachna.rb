@@ -11,25 +11,25 @@
 class Rachna < Formula
   desc "One isolated Linux microVM per project, configured by rachna.nix"
   homepage "https://github.com/rachna-dev/rachna"
-  version "0.1.2"
+  version "0.1.4"
   license "MIT"
 
   GUEST_VERSION = "26.11-3181085"
 
   on_arm do
     url "https://github.com/rachna-dev/rachna/releases/download/v#{version}/rachna-aarch64-apple-darwin.tar.gz"
-    sha256 "30bfd475bd56914a20d644838c6a90b9208994f7fec9442aac5a32d00bb8624a"
+    sha256 "a9675925c0dd96c7555eb072e97f3c2f6d6264c38286c59e3d9d9f2f6b79cfc8"
 
     resource "guest" do
       url "https://github.com/rachna-dev/rachna/releases/download/v#{version}/rachna-guest-#{GUEST_VERSION}-aarch64.tar.gz"
-      # sha256 filled in from the release's .sha256 asset at tap-update time
+      sha256 "69c468831122554b21c4fec5c168a915f16e385a859fb93190ee3c61e5a1a62f"
     end
 
     # The prebuilt guest agent, so `rachna build` (project images from
     # `environment.packages`) works without a source checkout.
     resource "agent" do
       url "https://github.com/rachna-dev/rachna/releases/download/v#{version}/rachna-guest-agent-#{GUEST_VERSION}-aarch64"
-      # sha256 filled in from the release's .sha256 asset at tap-update time
+      sha256 "207f93fce91199acb16c60600c29adc67f37468fdff1788da3c1efa902510abc"
     end
   end
 
