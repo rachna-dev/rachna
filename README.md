@@ -69,7 +69,7 @@ curl -fsSL https://raw.githubusercontent.com/rachna-dev/rachna/main/ci/install.s
 
 Fetches the binary and the Linux guest image for your machine, verifies both
 against published checksums, and puts `rachna` in `~/.local/bin`. No Nix
-needed.
+needed. Pin a version with `RACHNA_VERSION=v0.1.0`; the default is `latest`.
 
 Two guest images are published per architecture, and they are different
 things:
@@ -103,7 +103,11 @@ bash ci/build-guest.sh         # the guest image, ~10 min, 615 MB
 Use `devenv shell -- build` rather than `cargo build` on macOS: the binary
 needs the `com.apple.security.virtualization` entitlement to create a VM at
 all, and every relink discards it. The signature is ad-hoc — no certificate
-or Apple account involved.
+or Apple account involved. A binary you build yourself is not quarantined and
+never hits Gatekeeper, so building from source is also the no-Apple-account
+path around the macOS malware dialog on the downloaded release; a
+Developer ID–notarized release (repo variable `NOTARIZE=true` plus the
+`APPLE_*` secrets in `release.yml`) removes the `xattr` step instead.
 
 Then in any project directory:
 

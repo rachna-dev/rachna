@@ -51,7 +51,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'attach the images to a draft release'
+        description: 'publish the images as a release'
         type: boolean
         default: false
 
@@ -258,7 +258,7 @@ jobs:
           retention-days: 14
 
   release:
-    name: attach to a draft release
+    name: publish the release
     # BOTH builds, so a release carries the real guest as well as the
     # stand-in. With `needs: build` alone a tag could publish while the
     # real-guest job was still running, and the release would be missing
@@ -280,12 +280,17 @@ jobs:
           pattern: rachna-*guest-*
           merge-multiple: true
 
-      # DRAFT, deliberately. A guest image is the thing a user's
-      # environment boots from, so publishing one should be a decision
-      # somebody makes rather than a side effect of pushing a tag.
+      # Pushing a tag IS the decision to publish: the tag exists to ship,
+      # and this job only runs on a tag or an explicit publish request.
       - uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          # PUBLISHED, not draft: `ci/install.sh` fetches from
+          # releases/latest/download, which 404s on a draft — a
+          # draft-only tag is exactly how "nothing was released"
+          # happened. The job only runs on a tag or an explicit
+          # publish input, so publishing here is the decision,
+          # not a side effect.
+          draft: false
           files: |
             rachna-guest-*.tar.gz
             rachna-real-guest-*.tar.gz

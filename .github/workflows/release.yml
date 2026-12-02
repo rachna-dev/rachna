@@ -45,7 +45,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'attach the binaries to a draft release'
+        description: 'publish the binaries as a release'
         type: boolean
         default: false
 
@@ -132,7 +132,7 @@ jobs:
           retention-days: 14
 
   release:
-    name: attach to a draft release
+    name: publish the release
     needs: build
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish
     runs-on: ubuntu-24.04
@@ -146,7 +146,13 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          # PUBLISHED, not draft: `ci/install.sh` fetches from
+          # releases/latest/download, which 404s on a draft — a
+          # draft-only tag is exactly how "nothing was released"
+          # happened. The job only runs on a tag or an explicit
+          # publish input, so publishing here is the decision,
+          # not a side effect.
+          draft: false
           files: |
             rachna-*.tar.gz
             rachna-*.tar.gz.sha256
@@ -183,8 +189,10 @@ jobs:
             `VZVirtualMachine.init` throws and no VM can be created at all.
             The release job verifies the packaged binary still carries it.
 
-            Notarizing would remove the `xattr` step. It needs an Apple
-            Developer account, and is not set up yet.
+            Notarizing removes the `xattr` step. It needs an Apple
+            Developer account: set the repo variable `NOTARIZE=true` and the
+            `APPLE_*` secrets (see the `notarize` job in release.yml), and the
+            release is re-signed, notarized, stapled and swapped in place.
 
             ### The guest image
 
@@ -192,3 +200,69 @@ jobs:
             the `guest` workflow. Unpack it into
             `~/.rachna/guests/<version>-<arch>/`, or build one locally with
             `bash ci/build-guest.sh`.
+
+  # OPTIONAL Developer ID signing + notarization, gated on a REPO VARIABLE
+  # (`NOTARIZE=true`), not a secret — secrets cannot appear in `if:`. Until
+  # the variable is set and the secrets below exist, the shipped story stays
+  # the ad-hoc binary plus "clear the quarantine flag" in the release notes;
+  # this job only upgrades it.
+  #
+  # Secrets the variable implies (set them as repo secrets):
+  #   APPLE_CERTIFICATE            base64 of the Developer ID Application .p12
+  #   APPLE_CERTIFICATE_PASSWORD   that p12's password
+  #   APPLE_TEAM_ID                the team id
+  #   APPLE_ID                     Apple ID email for notarytool
+  #   APPLE_APP_SPECIFIC_PASSWORD  app-specific password for notarytool
+  notarize:
+    name: notarize the macOS binary
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v') && vars.NOTARIZE == 'true'
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rachna-aarch64-apple-darwin
+
+      - uses: apple-actions/import-codesign-certs@v3
+        with:
+          p12-file-base64: ${{ secrets.APPLE_CERTIFICATE }}
+          p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+
+      # Re-sign with the Developer ID (keeping the entitlement — it is what
+      # lets VZVirtualMachine.init succeed at all), notarize, staple, then
+      # REPLACE the release asset in place with --clobber, so the installer
+      # URL does not change between notarized and ad-hoc builds.
+      - name: sign, notarize, staple, re-upload
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          tar -xzf rachna-aarch64-apple-darwin.tar.gz
+          identity=$(security find-identity -v -p codesigning \
+            | grep 'Developer ID Application' | head -1 \
+            | sed 's/.*"\(.*\)".*/\1/')
+          test -n "$identity" || { echo 'no Developer ID identity in keychain' >&2; exit 1; }
+          codesign --force --sign "$identity" --options runtime --timestamp \
+            --entitlements build/vz.entitlements rachna
+          codesign -v rachna
+          codesign -d --entitlements - rachna 2>&1 \
+            | grep -q 'com.apple.security.virtualization' || {
+              echo 'entitlement lost in re-sign' >&2; exit 1; }
+          xcrun notarytool store-credentials rachna-notary \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_PASSWORD"
+          xcrun notarytool submit rachna --keychain-profile rachna-notary --wait
+          xcrun stapler staple rachna
+          tar -czf rachna-aarch64-apple-darwin.tar.gz rachna
+          shasum -a 256 rachna-aarch64-apple-darwin.tar.gz \
+            > rachna-aarch64-apple-darwin.tar.gz.sha256
+          GH_TOKEN=${{ secrets.GITHUB_TOKEN }} gh release upload "$GITHUB_REF_NAME" \
+            rachna-aarch64-apple-darwin.tar.gz \
+            rachna-aarch64-apple-darwin.tar.gz.sha256 --clobber
+          echo '  notarized build replaced the ad-hoc asset on the release'
