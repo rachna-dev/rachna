@@ -298,9 +298,10 @@ pub fn launch_for(
         // `mount_parameters` for why that is the only channel available
         // before the guest has mounted anything.
         cmdline: format!(
-            "console=hvc0 root=/dev/vda rw{}{}",
+            "console=hvc0 root=/dev/vda rw{}{}{}",
             mount_parameters(&shares),
-            substituter_parameters(policy)
+            substituter_parameters(policy),
+            forward_parameters(policy)
         ),
         memory_mib: policy.resources.memory_mib,
         cpus: policy.resources.cpus,
@@ -446,6 +447,40 @@ fn mount_parameters(shares: &[Share]) -> String {
 /// So this emits `rachna.substituters=<url>,<url>` for every allowed
 /// endpoint that is a known binary cache, and nothing when the policy
 /// allows none. A guest with no parameter keeps the old behaviour exactly.
+/// The `rachna.forward=<guest-port>,…` kernel parameter: every granted
+/// port, so the guest agent can listen for host connections on the
+/// matching vsock port and relay them to `127.0.0.1:<port>` in the VM.
+///
+/// A kernel parameter because it is the only channel that reaches the
+/// guest before anything is mounted (same reason as
+/// [`substituter_parameters`]). GUEST ports only — the host-side listen
+/// port is bound by the host and never crosses into the guest, and the
+/// guest never sees rachna.nix, only the derived numbers.
+#[must_use]
+pub fn forward_parameters(policy: &Policy) -> String {
+    let mut ports: Vec<u16> = policy
+        .grants
+        .iter()
+        .filter_map(|grant| match grant {
+            crate::grant::Grant::Port { guest, .. } => Some(*guest),
+            _ => None,
+        })
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    if ports.is_empty() {
+        return String::new();
+    }
+    format!(
+        " rachna.forward={}",
+        ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
 #[must_use]
 pub fn substituter_parameters(policy: &Policy) -> String {
     // KNOWN CACHES ONLY, not every allowed host. `network.allow` is about
@@ -658,6 +693,31 @@ mod tests {
     use crate::resources::Resources;
 
     /// A policy granting these hosts on 443.
+    #[test]
+    fn granted_ports_ride_the_cmdline_as_guest_ports_sorted_and_deduped() {
+        // The forward channel's contract with the guest init: guest ports
+        // only (the host bind port never crosses into the guest), comma-
+        // separated because a space would end the kernel parameter.
+        let mut policy = policy_allowing(&[]);
+        policy.grants = vec![
+            crate::grant::Grant::Port {
+                guest: 6379,
+                host: 6379,
+            },
+            crate::grant::Grant::Port {
+                guest: 5432,
+                host: 15432,
+            },
+            crate::grant::Grant::Port {
+                guest: 6379,
+                host: 6379,
+            },
+        ];
+        assert_eq!(forward_parameters(&policy), " rachna.forward=5432,6379");
+        policy.grants.clear();
+        assert_eq!(forward_parameters(&policy), "");
+    }
+
     fn policy_allowing(hosts: &[&str]) -> Policy {
         let mut policy = policy();
         policy.grants = hosts

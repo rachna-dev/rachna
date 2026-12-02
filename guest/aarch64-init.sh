@@ -418,6 +418,17 @@ for mod in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; d
   insmod "$MODBASE/$mod.ko" 2>/dev/null || true
 done
 if [ -c /dev/vsock ]; then
+  # PORT FORWARDING: the granted guest ports ride the kernel cmdline as
+  # `rachna.forward=6379,5432` (a kernel parameter because it is the only
+  # channel that reaches the guest before anything is mounted). The agent
+  # listens on vsock FORWARD_VSOCK_BASE+port and relays to 127.0.0.1:port
+  # INSIDE the VM — the guest never dials out to the host's network.
+  forward=$(sed -n 's/.*rachna\.forward=\([^ ]*\).*/\1/p' /proc/cmdline)
+  if [ -n "$forward" ]; then
+    RACHNA_FORWARD_PORTS=$(echo "$forward" | tr ',' ' ')
+    export RACHNA_FORWARD_PORTS
+    echo "RACHNA-FORWARD: $RACHNA_FORWARD_PORTS"
+  fi
   @GUEST_AGENT@/bin/rachna-guest-agent all >/data/guest-agent.log 2>&1 &
   echo "RACHNA-AGENT-PID: $!"
 else

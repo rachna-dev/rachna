@@ -42,16 +42,7 @@ fn main() -> ExitCode {
             eprintln!("run `rachna --help` for the available commands");
             ExitCode::from(USAGE)
         }
-        Ok(Invocation::Shim { tool, args }) => {
-            // The shim path. Arguments are handed on untouched — `17` §1's
-            // whole reason for choosing lexopt over clap.
-            eprintln!(
-                "rachna: the `{tool}` shim needs a running environment \
-                 (step 13); {} argument(s) would be forwarded verbatim",
-                args.len()
-            );
-            ExitCode::from(UNIMPLEMENTED)
-        }
+        Ok(Invocation::Shim { tool, args }) => commands::shim(&tool, &args),
         Ok(Invocation::Rachna(command)) => run(command),
     }
 }
@@ -410,6 +401,61 @@ mod commands {
     /// (`00` §5.1). Talks to the supervisor's api socket, which relays to
     /// the guest agent; stdio is streamed and the exit code propagated.
     pub(crate) fn exec(command: &str) -> ExitCode {
+        exec_line(command)
+    }
+
+    /// The shim path: invoked under a tool's name (a symlink in the shim
+    /// dir), forward `tool args...` to the RUNNING guest, arguments
+    /// verbatim (`00` §6.4, `17` §1). Two gates, in order:
+    ///
+    ///   1. the tool must be DECLARED in `tools.expose` — exposing is a
+    ///      permission, and the refusal names the narrowest grant;
+    ///   2. the environment must be running (same check as `exec`).
+    pub(crate) fn shim(tool: &str, args: &[std::ffi::OsString]) -> ExitCode {
+        let context = match context() {
+            Ok(context) => context,
+            Err(why) => {
+                eprintln!("rachna: {why}");
+                return ExitCode::from(FAILED);
+            }
+        };
+        let (_, spec) = match run::evaluate_both(&context) {
+            Ok(both) => both,
+            Err(error) => return report(&error),
+        };
+        if !spec.exposed_tools.iter().any(|(name, _)| name == tool) {
+            let declared: Vec<&str> = spec
+                .exposed_tools
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect();
+            eprintln!("rachna: `{tool}` is not exposed by this project's rachna.nix");
+            eprintln!(
+                "rachna: the narrowest grant that would allow it: tools.expose = [ {{ name = \"{tool}\"; kind = \"lsp\"; }} ];"
+            );
+            if !declared.is_empty() {
+                eprintln!("rachna: (declared here: {})", declared.join(", "));
+            }
+            return ExitCode::from(REFUSED);
+        }
+        // POSIX-quote every word so the guest shell receives the argv
+        // verbatim; the host composes the line, the guest runs it — the VM
+        // is the boundary, not the parser (`00` §5.1).
+        let mut line = shell_quote(tool);
+        for arg in args {
+            line.push(' ');
+            line.push_str(&shell_quote(&arg.to_string_lossy()));
+        }
+        exec_line(&line)
+    }
+
+    /// `'...'` with embedded quotes as `'\''` — the one quoting form every
+    /// POSIX shell reads identically.
+    fn shell_quote(word: &str) -> String {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+
+    fn exec_line(command: &str) -> ExitCode {
         use std::io::Write;
 
         let context = match context() {
@@ -1089,6 +1135,9 @@ mod commands {
             let _ = std::fs::remove_file(orphan.name.path(&paths));
         }
         let _ = std::fs::remove_file(rachna::supervise::held_marker(&paths));
+        // A fresh start clears any stale "config changed" marker from a
+        // previous run — the stamp below is what matters now.
+        let _ = std::fs::remove_file(paths.config_changed());
 
         let mut guest = match Guest::new(&plan) {
             Ok(guest) => guest,
@@ -1154,6 +1203,30 @@ mod commands {
                     );
                 }
             });
+        // PORT FORWARDING: one loopback listener per `ports` grant, each
+        // accepted connection relayed to the guest forwarder on vsock
+        // FORWARD_VSOCK_BASE + guest_port. The guest got the port list on
+        // the kernel cmdline (`rachna.forward=`, see `boot::forward_parameters`);
+        // the LISTEN port stays host-side and never crosses into the guest.
+        // The vsock connects themselves are serviced by the hold loop below,
+        // because every VZ call must run on the VM's queue (`02` §6.2).
+        let (forward_tx, forward_rx) =
+            std::sync::mpsc::channel::<rachna::supervise::ForwardRequest>();
+        for grant in &policy.grants {
+            if let rachna::grant::Grant::Port { guest: g, host: h } = grant {
+                let (g, h) = (*g, *h);
+                let tx = forward_tx.clone();
+                std::thread::spawn(move || {
+                    if let Err(error) = rachna::supervise::forward_listener(h, g, tx) {
+                        eprintln!(
+                            "rachna: cannot listen on 127.0.0.1:{h} for guest port {g}: {error}"
+                        );
+                    }
+                });
+            }
+        }
+        drop(forward_tx);
+
         // Ready markers: `start` waits for these before reporting success,
         // so the first `exec`/attach after "started" does not race the
         // connects (which can each take up to 30s on a slow boot).
@@ -1261,6 +1334,12 @@ mod commands {
         // process can restore what it saved, so the name lives here rather
         // than being re-read from a request.
         let mut held: Option<rachna::snapshots::SnapshotName> = None;
+        // HOT-RELOAD DETECTION (`00` §3.5): the stamp of the rachna.nix this
+        // environment was started with. When it changes while running, the
+        // change is classified and RECORDED for `status` — never applied
+        // live, because a widening change needs a human's approval (§3.10c)
+        // and even a narrowing one swaps nothing until a restart.
+        let mut config_stamp = file_stamp(&context.config_file());
 
         loop {
             if suspended {
@@ -1287,6 +1366,9 @@ mod commands {
                             // `snapshots` list a session that is running.
                             let _ = std::fs::remove_file(&snapshot);
                             let _ = std::fs::remove_file(rachna::supervise::held_marker(&paths));
+                            // A fresh start clears any stale "config changed" marker from a
+                            // previous run — the stamp below is what matters now.
+                            let _ = std::fs::remove_file(paths.config_changed());
                             held = None;
                             eprintln!("rachna: resumed `{chosen}`");
                         }
@@ -1340,6 +1422,9 @@ mod commands {
                         let _ = std::fs::remove_file(name.path(&paths));
                     }
                     let _ = std::fs::remove_file(rachna::supervise::held_marker(&paths));
+                    // A fresh start clears any stale "config changed" marker from a
+                    // previous run — the stamp below is what matters now.
+                    let _ = std::fs::remove_file(paths.config_changed());
                     return ExitCode::from(OK);
                 } else {
                     std::thread::sleep(HOLD_TURN);
@@ -1421,6 +1506,26 @@ mod commands {
                 }
                 return ExitCode::from(OK);
             }
+
+            // Config changed while running? Record the verdict; do not
+            // apply. A broken file keeps the last-good policy and the
+            // marker says so — §3.5's negative acceptance test.
+            let stamp = file_stamp(&context.config_file());
+            if stamp != config_stamp {
+                config_stamp = stamp;
+                record_config_change(context, policy, &paths);
+            }
+
+            // Port-forward requests from the listener threads: connect to
+            // the guest's forwarder for that port ON THE VM'S QUEUE (the
+            // reason these arrive as messages rather than being connected
+            // on the listener thread itself) and hand back the fd.
+            while let Ok((port, reply)) = forward_rx.try_recv() {
+                let fd = guest
+                    .connect_vsock(rachna::agent::FORWARD_VSOCK_BASE + port)
+                    .ok();
+                let _ = reply.send(fd);
+            }
             std::thread::sleep(HOLD_TURN);
         }
     }
@@ -1457,6 +1562,74 @@ mod commands {
     /// `supervise.rs` already assumes: a pid in a state file that `stop`
     /// signals.
     #[cfg(target_os = "macos")]
+    /// mtime+len as the change detector. Cheap, and the only thing it
+    /// misses is a rewrite with identical size inside mtime resolution —
+    /// acceptable because the marker is advisory, never applied.
+    fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+        std::fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|t| (t, m.len())))
+    }
+
+    /// Re-evaluates `rachna.nix` and writes the `config.changed` marker
+    /// that `status` prints. DETECTION ONLY — the running policy is never
+    /// swapped here.
+    #[cfg(target_os = "macos")]
+    fn record_config_change(
+        context: &run::Context,
+        running: &rachna::decide::Policy,
+        paths: &rachna::layout::ProjectPaths,
+    ) {
+        let marker = paths.config_changed();
+        let invalid = |first: String| {
+            let _ = std::fs::write(
+                &marker,
+                format!(
+                    "rachna.nix no longer evaluates — the running environment keeps \
+                     the last good policy ({first})"
+                ),
+            );
+        };
+        match run::evaluate(context) {
+            Err(error) => invalid(
+                format!("{error}")
+                    .lines()
+                    .next()
+                    .unwrap_or("invalid")
+                    .to_owned(),
+            ),
+            Ok(proposed) => match rachna::reload::classify(running, &proposed) {
+                rachna::reload::Reload::Rejected { errors } => invalid(
+                    errors
+                        .all()
+                        .first()
+                        .map(|e| format!("{e}"))
+                        .unwrap_or_else(|| "invalid".to_owned()),
+                ),
+                rachna::reload::Reload::Accepted {
+                    disruption,
+                    needs_acknowledgement,
+                    ..
+                } => {
+                    if disruption == rachna::reload::Disruption::None {
+                        let _ = std::fs::remove_file(&marker);
+                    } else {
+                        let mut text = format!(
+                            "rachna.nix changed since start ({}) — restart to apply",
+                            disruption.as_str()
+                        );
+                        if needs_acknowledgement {
+                            text.push_str(
+                                "; the change widens access, so the restart will ask again",
+                            );
+                        }
+                        let _ = std::fs::write(&marker, text);
+                    }
+                }
+            },
+        }
+    }
+
     fn spawn_supervisor(context: &run::Context, accepted: bool) -> ExitCode {
         use rachna::supervise::{self, Role, Running, Supervised};
 
@@ -1958,7 +2131,7 @@ mod commands {
             }
         };
 
-        let (_, exec) = match run::evaluate_both(&context) {
+        let (policy, exec) = match run::evaluate_both(&context) {
             Ok(both) => both,
             Err(error) => return report(&error),
         };
@@ -2145,7 +2318,11 @@ mod commands {
             // Space-separated for the shell, which iterates them.
             .env("RACHNA_CLOSURE", store_paths.join(" "))
             .env("RACHNA_ENTRYPOINT", &entrypoint)
-            // `environment.variables`, as `NAME=value` lines.
+            // `environment.variables`, as `NAME=value` lines, PLUS one
+            // placeholder line per declared `secret <name>` — the guest
+            // gets `RACHNA_SECRET_<NAME>=rachna-placeholder-<name>` and
+            // never the value (`00` §3.6; the host-side substitution
+            // proxy that would swap it on the way out is not built yet).
             //
             // Parsed and discarded until now, exactly as `entrypoints`
             // was: a project could declare `NODE_ENV = "development"` and
@@ -2157,7 +2334,14 @@ mod commands {
             // would mean a variable named like one of `build-guest.sh`'s
             // own (`ARCH`, `OUT`, `ROOT`) silently changing how the image
             // is assembled. The format itself is owned by `ExecSpec`.
-            .env("RACHNA_VARIABLES", exec.variables_file_text())
+            .env("RACHNA_VARIABLES", {
+                let mut text = exec.variables_file_text();
+                for line in rachna::credential::placeholder_env_lines(&policy) {
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+                text
+            })
             .env("RACHNA_CLOSURE_KEY", plan.closure_key())
             .status();
         match assembled {
@@ -2339,6 +2523,15 @@ mod commands {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
+        }
+
+        // A rachna.nix edited while the environment was running: the
+        // supervisor detected it and recorded the verdict here. DETECTION
+        // only — nothing was applied without a restart.
+        if !running.is_empty() {
+            if let Ok(note) = std::fs::read_to_string(paths.config_changed()) {
+                println!("  ⚠ {note}");
+            }
         }
 
         println!("project:  {}", context.project.as_str());

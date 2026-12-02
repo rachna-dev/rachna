@@ -258,6 +258,16 @@ impl ProjectPaths {
     pub fn console_log(&self) -> PathBuf {
         self.runtime_dir().join("console.log")
     }
+
+    /// Written by the supervisor when `rachna.nix` changed while the
+    /// environment was running; read by `status`. DETECTION ONLY — the
+    /// running policy is never swapped without a restart, and a widening
+    /// change needs a fresh approval (`00` §3.10c), so the marker says
+    /// "restart to apply" rather than applying anything.
+    #[must_use]
+    pub fn config_changed(&self) -> PathBuf {
+        self.runtime_dir().join("config.changed")
+    }
 }
 
 /// The guest system this build is paired with.

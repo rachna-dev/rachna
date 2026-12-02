@@ -666,6 +666,22 @@ impl Guest {
         Ok(())
     }
 
+    /// One vsock connection to `port` in the guest, kept as a bare fd —
+    /// the port-forwarding path: each accepted host connection gets its
+    /// own stream to `FORWARD_VSOCK_BASE + guest_port`.
+    ///
+    /// Single attempt, no retry: the forward listeners start only after
+    /// the agent channel is up, so the guest is booted and a refusal is a
+    /// real refusal (the guest agent has no forwarder for that port),
+    /// which the caller reports rather than retrying forever.
+    ///
+    /// # Errors
+    ///
+    /// [`VmError`] when the guest does not answer on that port.
+    pub fn connect_vsock(&self, port: u32) -> Result<std::os::unix::io::OwnedFd, VmError> {
+        self.try_connect_port(port).map(|(_connection, fd)| fd)
+    }
+
     /// Connects to the guest's interactive shell on [`SHELL_VSOCK_PORT`].
     ///
     /// # Errors
@@ -697,7 +713,7 @@ impl Guest {
     /// the listener, so a refused connect on the first attempt is
     /// indistinguishable from a missing one. 30s covers a cold boot.
     fn connect_port(
-        &mut self,
+        &self,
         port: u32,
     ) -> Result<
         (
@@ -724,7 +740,7 @@ impl Guest {
 
     /// One connect attempt to a vsock port in the guest.
     fn try_connect_port(
-        &mut self,
+        &self,
         port: u32,
     ) -> Result<
         (

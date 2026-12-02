@@ -64,6 +64,14 @@ pub struct ExecSpec {
     pub services: Vec<Service>,
     /// Named commands: `rachna run dev`.
     pub entrypoints: Vec<(String, String)>,
+    /// Tools the host may proxy into the guest: `tools.expose`.
+    ///
+    /// (name, kind). `00` §6.4: exposing a tool is a DECLARED permission,
+    /// not a PATH entry — a shim proxies only names on this list, and the
+    /// refusal names the grant that would have allowed it. Kept out of the
+    /// closure key on purpose: exposing a tool changes no image, it is a
+    /// run-time decision read from rachna.nix.
+    pub exposed_tools: Vec<(String, String)>,
 }
 
 /// A service the guest should start.
@@ -231,7 +239,7 @@ fn fnv1a(text: &str) -> u64 {
 ///
 /// Separate from `config.rs`'s policy keys so each list stays readable, and
 /// so a key moving between the two is one edit rather than a merge.
-pub const EXEC_KEYS: &[&str] = &["environment", "services", "entrypoints"];
+pub const EXEC_KEYS: &[&str] = &["environment", "services", "entrypoints", "tools"];
 
 /// Parses the exec half of an evaluated config.
 ///
@@ -248,6 +256,7 @@ pub(crate) fn exec_spec(
         variables: variables(environment, errors),
         services: services(root, errors),
         entrypoints: entrypoints(root, errors),
+        exposed_tools: exposed_tools(root, errors),
     }
 }
 
@@ -481,6 +490,54 @@ fn entrypoints(
     entrypoints
 }
 
+/// `tools.expose = [ { name = "rust-analyzer"; kind = "lsp"; } ];`
+///
+/// (name, kind) pairs, sorted by name like `entrypoints`. The kind is
+/// validated in `config.rs` through `ToolKind::parse`; here it is carried
+/// as text so `exec.rs` does not depend on the CLI's type.
+fn exposed_tools(
+    root: &serde_json::Map<String, serde_json::Value>,
+    errors: &mut Vec<ConfigError>,
+) -> Vec<(String, String)> {
+    let Some(value) = root.get("tools").and_then(|t| t.get("expose")) else {
+        return Vec::new();
+    };
+    let Some(list) = value.as_array() else {
+        errors.push(ConfigError::WrongType {
+            at: "tools.expose".to_owned(),
+            expected: "a list of attribute sets",
+            found: json_type(value),
+        });
+        return Vec::new();
+    };
+    let mut tools = Vec::new();
+    for (index, element) in list.iter().enumerate() {
+        let at = format!("tools.expose[{index}]");
+        let Some(tool) = element.as_object() else {
+            errors.push(ConfigError::WrongType {
+                at,
+                expected: "an attribute set",
+                found: json_type(element),
+            });
+            continue;
+        };
+        let name = tool.get("name").and_then(|v| v.as_str());
+        let kind = tool.get("kind").and_then(|v| v.as_str());
+        match (name, kind) {
+            (Some(name), Some(kind)) if !name.trim().is_empty() => {
+                tools.push((name.to_owned(), kind.to_owned()))
+            }
+            _ => errors.push(ConfigError::WrongType {
+                at,
+                expected: "an attribute set with `name` and `kind` strings",
+                found: json_type(element),
+            }),
+        }
+    }
+    tools.sort();
+    tools
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,6 +598,38 @@ mod tests {
             exec.entrypoints,
             [("dev".to_owned(), "npm run dev".to_owned())]
         );
+    }
+
+    #[test]
+    fn exposed_tools_are_parsed_as_name_kind_pairs() {
+        // `00` §6.4: a tool is proxied only when DECLARED here, so the
+        // shim's allow-list is this list and nothing else (not PATH, not
+        // the shim directory).
+        let exec = spec(&with(
+            r#""tools": { "expose": [ { "name": "rust-analyzer", "kind": "lsp" },
+                                     { "name": "cargo", "kind": "command" } ] }"#,
+        ));
+        assert_eq!(
+            exec.exposed_tools,
+            [
+                ("cargo".to_owned(), "command".to_owned()),
+                ("rust-analyzer".to_owned(), "lsp".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tool_entry_without_a_kind_is_an_error_not_a_silent_skip() {
+        let errs = errors(&with(r#""tools": { "expose": [ { "name": "x" } ] }"#));
+        // config.rs validates the kind through ToolKind::parse, so the
+        // error comes from there; what matters here is that it is AN
+        // error, not a tool silently exposed with an empty kind.
+        assert!(!errs.is_empty(), "a kindless expose must not parse");
+    }
+
+    #[test]
+    fn a_spec_with_packages_needs_its_own_image() {
+        let exec = spec(&with(r#""environment": { "packages": ["jq"] }"#));
         assert!(!exec.is_bare(), "a spec with packages needs its own image");
     }
 
@@ -565,6 +654,9 @@ mod tests {
                 "environment" => with(r#""environment": { "packages": ["jq"] }"#),
                 "services" => with(r#""services": { "redis": { "enable": true } }"#),
                 "entrypoints" => with(r#""entrypoints": { "dev": "true" }"#),
+                "tools" => {
+                    with(r#""tools": { "expose": [ { "name": "rust-analyzer", "kind": "lsp" } ] }"#)
+                }
                 other => panic!("no fixture for {other}"),
             };
             crate::config::parse_both(&json, Capabilities::all())

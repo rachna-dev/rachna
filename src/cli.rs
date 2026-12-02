@@ -1162,6 +1162,10 @@ ENVIRONMENT
   run <name>                run a declared entrypoints.<name> in it
   doctor                    check this host, and verify enforcement
 
+TOOL SHIMS  (symlink rachna as the tool's name, e.g. ~/.rachna/bin/rust-analyzer)
+  <tool> [args...]          run an EXPOSED tool (tools.expose in rachna.nix)
+                            inside the RUNNING environment, arguments verbatim
+
 CONFIG
   config inspect            the effective config, with defaults visible
   config diff               live runtime versus the file

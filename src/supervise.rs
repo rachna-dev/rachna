@@ -38,6 +38,7 @@
 use crate::layout::ProjectPaths;
 use core::fmt;
 use std::ffi::OsString;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -237,6 +238,80 @@ fn relay_shell(
     // mid-line, then reap the reader — it ends when the guest closes.
     let _ = rustix::net::shutdown(guest.as_fd(), rustix::net::Shutdown::Write);
     let _ = reader.join();
+}
+
+/// The request a forward listener sends the supervisor when a host client
+/// connects: which GUEST port to reach, and where to send the resulting
+/// vsock fd (or `None` when the guest refused).
+#[cfg(unix)]
+pub type ForwardRequest = (
+    u32,
+    std::sync::mpsc::Sender<Option<std::os::unix::io::OwnedFd>>,
+);
+
+/// Listens on `127.0.0.1:host_port` for one granted port and relays every
+/// accepted connection to the guest's forwarder for `guest_port`.
+///
+/// The guest-side vsock connect cannot happen on this thread — every VZ
+/// call must run on the VM's queue (`02` §6.2) — so each accept sends a
+/// [`ForwardRequest`] to the supervisor's hold loop and blocks on the
+/// reply. The guest agent listens on `FORWARD_VSOCK_BASE + guest_port`.
+///
+/// Binding is host-local loopback only: a forwarded port is reachable
+/// from this machine, never from the network, which is the whole point of
+/// the grant being a number and not an interface.
+#[cfg(unix)]
+pub fn forward_listener(
+    host_port: u16,
+    guest_port: u16,
+    requests: std::sync::mpsc::Sender<ForwardRequest>,
+) -> std::io::Result<()> {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, host_port))?;
+    eprintln!("rachna: forwarding 127.0.0.1:{host_port} -> guest :{guest_port}");
+    for stream in listener.incoming() {
+        let Ok(client) = stream else { continue };
+        let requests = requests.clone();
+        std::thread::spawn(move || {
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            if requests.send((u32::from(guest_port), reply_tx)).is_err() {
+                return; // supervisor gone: nothing to connect through
+            }
+            let Ok(Some(fd)) = reply_rx.recv() else {
+                return; // guest refused or the supervisor died mid-reply
+            };
+            let guest = std::fs::File::from(fd);
+            // Two pumps, one per direction, each owning its streams; the
+            // first EOF or error on either ends the session.
+            let (Ok(client_w), Ok(guest_w)) = (client.try_clone(), guest.try_clone()) else {
+                return;
+            };
+            let pump = std::thread::spawn(move || pump_bytes(client, guest_w));
+            pump_bytes(guest, client_w);
+            let _ = pump.join();
+        });
+    }
+    Ok(())
+}
+
+/// Pumps bytes from `from` to `to` until EOF or error. The two directions
+/// of a forwarded connection each run one of these on its own thread.
+#[cfg(unix)]
+fn pump_bytes<F, T>(mut from: F, mut to: T)
+where
+    F: Read + Send + 'static,
+    T: Write + Send + 'static,
+{
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                if to.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// How long to wait for a virtiofsd socket before giving up.

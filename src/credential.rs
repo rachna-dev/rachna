@@ -127,6 +127,45 @@ impl fmt::Display for Placeholder {
     }
 }
 
+/// The environment lines that hand a guest its DECLARED secrets as
+/// placeholders: `RACHNA_SECRET_<NAME>=<token>`, one per allowed
+/// [`Grant::Secret`] in the policy (the engine decides which are allowed,
+/// via [`placeholders_for`] — not this function).
+///
+/// The real VALUE never appears in these lines — only the placeholder
+/// token, which is public by design. The host-side substitution proxy
+/// (`00` §3.6) is what turns the placeholder into the real value on the
+/// way OUT of the guest; until that proxy is built, the guest holds the
+/// placeholder and nothing else, which is the property that matters: a
+/// snapshot cannot leak a token that never entered the guest.
+///
+/// The env-var name is `RACHNA_SECRET_` plus the secret name uppercased
+/// with non-alphanumerics mapped to `_`, so `github-token` becomes
+/// `RACHNA_SECRET_GITHUB_TOKEN`.
+#[must_use]
+pub fn placeholder_env_lines(policy: &Policy) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Ok(placeholders) = placeholders_for(policy) {
+        for placeholder in placeholders {
+            let var = format!(
+                "RACHNA_SECRET_{}",
+                placeholder
+                    .name()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        '_'
+                    })
+                    .collect::<String>()
+            );
+            lines.push(format!("{var}={}", placeholder.token()));
+        }
+    }
+    lines.sort();
+    lines
+}
+
 /// A real credential value.
 ///
 /// # Why this type exists rather than a `String`
@@ -485,6 +524,23 @@ mod tests {
         let placeholders = placeholders_for(&policy).expect("valid names");
         let names: Vec<&str> = placeholders.iter().map(Placeholder::name).collect();
         assert_eq!(names, vec!["GITHUB_TOKEN", "NPM_TOKEN"]);
+    }
+
+    #[test]
+    fn placeholder_env_lines_carry_only_the_token_never_a_value() {
+        // The placeholder half of `00` §3.6, wired to the guest's
+        // environment: a declared secret becomes RACHNA_SECRET_<NAME>=
+        // <placeholder token>, and the REAL value appears nowhere — that
+        // is what makes a snapshot unable to leak it.
+        let policy = policy_with(Profile::Online, &["github-token"]);
+        let lines = placeholder_env_lines(&policy);
+        assert_eq!(
+            lines,
+            vec!["RACHNA_SECRET_GITHUB_TOKEN=rachna-placeholder-github-token"]
+        );
+        assert!(!lines.iter().any(|l| l.contains(REAL)));
+        // A sealed profile withholds credentials, so no env line at all.
+        assert!(placeholder_env_lines(&policy_with(Profile::Sealed, &["github-token"])).is_empty());
     }
 
     #[test]

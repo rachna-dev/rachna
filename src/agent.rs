@@ -38,6 +38,13 @@ use crate::transport::{Connection, TransportError};
 use core::fmt;
 use std::io::{Read, Write};
 
+/// The vsock port a granted guest port `P` is forwarded on: the guest
+/// agent listens on `FORWARD_VSOCK_BASE + P` and relays to
+/// `127.0.0.1:P` inside the VM; the host connects here. Host-chosen,
+/// like [`crate::backend::macos_vm::AGENT_VSOCK_PORT`] — the guest never
+/// picks the address it is reached at (`01` §2.5).
+pub const FORWARD_VSOCK_BASE: u32 = 40000;
+
 /// How much of a command's output to forward in one message.
 ///
 /// The transport caps a body (`protocol.rs`), so output is chunked rather

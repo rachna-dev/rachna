@@ -45,6 +45,14 @@ fn main() -> ExitCode {
             // feature, so a panic in one must not take the other down.
             let agent = std::thread::spawn(|| run_agent(AGENT_PORT));
             let shell = std::thread::spawn(|| run_shell(SHELL_PORT));
+            // Port forwarding: one vsock listener per granted guest port
+            // (RACHNA_FORWARD_PORTS, set by the init from the
+            // `rachna.forward=` kernel parameter), each accepted connection
+            // relayed to 127.0.0.1:<port> INSIDE the VM. The guest dials
+            // only its own loopback — never the host's network.
+            for port in forward_ports() {
+                std::thread::spawn(move || run_forwarder(port));
+            }
             let a = agent.join();
             let s = shell.join();
             let ok = |r: std::thread::Result<ExitCode>| matches!(r, Ok(code) if code == ExitCode::from(0));
@@ -87,6 +95,58 @@ fn run_agent(port: u32) -> ExitCode {
             }
             Err(error) => {
                 eprintln!("rachna-guest-agent: accept failed: {error}");
+            }
+        }
+    }
+}
+
+/// The granted guest ports to forward, from `RACHNA_FORWARD_PORTS`
+/// (comma- or space-separated, exported by the init from the kernel
+/// cmdline). Empty when the policy grants no ports.
+fn forward_ports() -> Vec<u16> {
+    std::env::var("RACHNA_FORWARD_PORTS")
+        .unwrap_or_default()
+        .split([',', ' ', '\t', '\n'])
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u16>().ok())
+        .collect()
+}
+
+/// Forwards one granted guest port: listens on vsock
+/// `FORWARD_VSOCK_BASE + port` (host-chosen, `01` §2.5) and relays each
+/// accepted connection to `127.0.0.1:port` inside the VM.
+fn run_forwarder(port: u16) {
+    let vsock_port = rachna::agent::FORWARD_VSOCK_BASE + u32::from(port);
+    let listener = match listen_vsock(vsock_port) {
+        Ok(fd) => fd,
+        Err(error) => {
+            eprintln!(
+                "rachna-guest-agent: cannot forward port {port} (vsock {vsock_port}): {error}"
+            );
+            return;
+        }
+    };
+    eprintln!("rachna-guest-agent: forwarding vsock {vsock_port} -> 127.0.0.1:{port}");
+    loop {
+        match accept(listener.as_raw_fd()) {
+            Ok(conn_fd) => {
+                std::thread::spawn(move || {
+                    // Connect to the service on the guest's OWN loopback;
+                    // the guest never dials the host's network.
+                    match std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)) {
+                        Ok(tcp) => {
+                            let _ = relay(conn_fd, tcp.as_raw_fd());
+                        }
+                        Err(error) => {
+                            eprintln!("rachna-guest-agent: 127.0.0.1:{port} refused: {error}");
+                            // SAFETY: conn_fd is owned by this thread.
+                            unsafe { libc::close(conn_fd) };
+                        }
+                    }
+                });
+            }
+            Err(error) => {
+                eprintln!("rachna-guest-agent: forward accept failed: {error}");
             }
         }
     }
