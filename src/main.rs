@@ -708,6 +708,9 @@ mod commands {
                 println!("already running ({} process(es))", running.processes.len());
                 // devenv-shell UX: `start` is the way IN, so an already
                 // running environment still attaches at a terminal.
+                // macOS only, like `attach_shell` itself — Linux has no
+                // attach path yet, so there it just reports and exits 0.
+                #[cfg(target_os = "macos")]
                 if context.interactive {
                     return attach_shell(&context);
                 }
