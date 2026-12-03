@@ -894,32 +894,21 @@ mod commands {
         supervise: bool,
         accepted: bool,
     ) -> ExitCode {
-        // WARNED HERE, ON THE USER'S TERMINAL, before anything forks —
-        // and ONLY when this process is about to fork.
+        // BUILT HERE, IN THE PARENT, BEFORE ANY FORK — so the fetch and
+        // assembly logs stream to the user's terminal instead of landing
+        // only in `supervisor.log`, which is where a post-fork build's
+        // output goes and why a first `start` used to look like a hang.
+        // The supervisor's own `ensure_image` (in `launch_approved`) then
+        // finds the image present and returns instantly — a `Provenance`
+        // lookup is a filesystem check, so asking twice is cheap.
         //
-        // `launch_approved` warns too, from inside the supervisor, whose
-        // stderr is `supervisor.log`. On a plain `rachna start` that file is
-        // the only place it would appear, so this line exists. But on
-        // `--supervise` the supervisor IS this process, and warning in both
-        // places printed the message TWICE — which reads as two separate
-        // problems rather than one. Measured on a real start.
-        //
-        // A `Provenance` lookup is a filesystem check and nothing more, so
-        // asking twice is cheaper than plumbing the answer into the child.
+        // ONLY when this process is about to fork: under `--supervise` the
+        // supervisor IS this process, and building in both places would
+        // print the logs twice.
         #[cfg(target_os = "macos")]
         if !supervise {
-            if let Ok((_, provenance)) = rachna::boot::Image::find_for(&context.rachna_root, exec) {
-                if provenance.needs_build() {
-                    // The supervisor will build it (`run::ensure_image`);
-                    // say so here, on the user's terminal, before the fork.
-                    eprintln!(
-                        "rachna: this project's packages are not in an image yet — \
-                         building it now, host-side (first start fetches them; \
-                         later starts are instant)"
-                    );
-                } else if let Some(warning) = provenance.warning() {
-                    eprintln!("rachna: {warning}");
-                }
+            if let Err(error) = run::ensure_image(context, policy, exec) {
+                return report(&error);
             }
         }
 

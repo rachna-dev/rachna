@@ -79,7 +79,7 @@ things:
 | | size | what it is |
 |---|---|---|
 | default | ~143 MB | A busybox root. Proven on real hardware, and what `rachna start` boots today. Runs a fixed demo rather than a declared service set. |
-| `RACHNA_GUEST=real` | ~637 MB | `guest/guest.nix` built for real — a NixOS system with systemd, `services.postgresql` as a declared service, and `devenv` in the image. **Built and verified, not yet booted.** |
+| `RACHNA_GUEST=real` | ~637 MB | `guest/guest.nix` built for real — a NixOS system with systemd, `services.postgresql` as a declared service, and `devenv` in the image. **Built and verified; cannot boot on macOS/VZ yet — measured: its `root.img` is a squashfs and VZ only attaches raw block devices (`the storage device attachment is invalid`). It targets the Linux/Cloud Hypervisor path; an ext4 variant for VZ is the fix.** |
 
 The real guest is the one Rachna is designed around; it is opt-in only until
 it has been booted on real hardware, because shipping an unbooted image as
@@ -232,7 +232,7 @@ is the missing piece; edit the file by hand in the meantime. Also `doctor`,
 
 | Scenario | Behavior |
 |---|---|
-| `start`, nothing running, at a terminal | gate → `a` → **build the project image first if `environment.packages` is declared and not built yet** → boot → you are **in the guest shell** |
+| `start`, nothing running, at a terminal | gate → `a` → **build the project image first if `environment.packages` is declared and not built yet, with the fetch/assembly logs streaming on your terminal** → boot → you are **in the guest shell** |
 | `start`, nothing running, in CI (no TTY) | gate → `--accept` → boot → returns when the guest prints its ready marker |
 | `start`, VM already running | prints `already running`, attaches another shell to the **same** VM |
 | you type `exit` in the guest shell | back at your host prompt; **the VM keeps running** |
