@@ -2046,6 +2046,16 @@ mod tests {
             perms.set_mode(0o555);
         }
         std::fs::set_permissions(&guests, perms).expect("chmod");
+        // The precondition of this test is that the chmod is ENFORCED. It is
+        // not for root (the Arch gate runs in a docker container as euid 0),
+        // so probe it directly rather than reading euid: if a write still
+        // succeeds, the EACCES setup below cannot fail and the test would
+        // assert on a scenario that does not exist.
+        let probe = guests.join(".rachna-eacces-probe");
+        if std::fs::write(&probe, b"x").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return;
+        }
         let exec = crate::exec::ExecSpec {
             packages: vec!["ripgrep".to_owned()],
             ..crate::exec::ExecSpec::default()
