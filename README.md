@@ -186,6 +186,15 @@ allowlist denies all network rather than permitting it.
 A project cannot pin its own nixpkgs revision — that belongs to the `rachna`
 version, so two people with the same `rachna.nix` get the same machine.
 
+## Examples
+
+[`examples/`](examples/) has three copy-and-run projects:
+[`minimal`](examples/minimal/) (one package),
+[`node-postgres`](examples/node-postgres/) (Node + Postgres in the VM, both
+ports forwarded to 127.0.0.1 on the host), and
+[`devenv`](examples/devenv/) (devenv + direnv as plain packages; the guest
+consumes `devenv.nix`/`.envrc` itself).
+
 ## Commands
 
 Working today:
