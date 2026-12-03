@@ -95,10 +95,10 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@nextest
-      # PINNED: cargo-mutants 28 changed --shard to reject k == n ("shard k
-      # must be less than n"), which killed shard 6/6; 27.1.0 (what the dev
-      # shell has) takes 1..=n. Same version everywhere or the shard math
-      # differs between local and CI.
+      # PINNED, and the shard is 0-BASED: `--shard k/n` takes k in 0..n
+      # (measured on 27.1.0: `6/6` is rejected with "shard k must be less
+      # than n"; `0/6`..`5/6` are the valid six). Same version everywhere
+      # or the shard math differs between local and CI.
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@27.1.0

@@ -39,7 +39,7 @@ permissions:
 
 jobs:
   mutants:
-    name: full mutation sweep (shard ${{ matrix.shard }}/6)
+    name: full mutation sweep (shard ${{ matrix.shard }}/6, 0-based)
     runs-on: ubuntu-latest
     # ~13 h split six ways is ~2.2 h, so 4 h is generous headroom without
     # being the 6 h default that the unsharded job used to die against.
@@ -50,15 +50,17 @@ jobs:
       # behind whichever shard happened to report first.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        # 0-based: cargo-mutants --shard takes k in 0..n (measured:
+        # 6/6 is rejected, 0/6..5/6 work).
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@nextest
-      # PINNED: cargo-mutants 28 changed --shard to reject k == n ("shard k
-      # must be less than n"), which killed shard 6/6; 27.1.0 (what the dev
-      # shell has) takes 1..=n. Same version everywhere or the shard math
-      # differs between local and CI.
+      # PINNED, and the shard is 0-BASED: `--shard k/n` takes k in 0..n
+      # (measured on 27.1.0: `6/6` is rejected with "shard k must be less
+      # than n"; `0/6`..`5/6` are the valid six). Same version everywhere
+      # or the shard math differs between local and CI.
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@27.1.0
