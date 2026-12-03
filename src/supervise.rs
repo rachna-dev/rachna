@@ -55,6 +55,32 @@ use std::time::Duration;
 /// `agent_fd` produces a fresh dup of the guest-agent connection per call,
 /// so concurrent `exec`s each get their own stream. When it returns `None`
 /// the CLI is told the agent is not connected, with the reason.
+/// Binds the API socket, recovering from a stale socket FILE.
+///
+/// A stale socket file (left by a supervisor that was killed) makes bind
+/// fail with EADDRINUSE even though nobody is listening. Probe: if nothing
+/// answers a connect, the file is stale — remove and rebind. If something
+/// answers, a live supervisor owns the socket and this call must NOT steal
+/// the path: it returns the original error.
+///
+/// Extracted from `serve_api` so both sides of the guard are testable: the
+/// mutation sweep found `AddrInUse && connect.is_err()` replaced with
+/// `true`/`false` surviving, because nothing drove the function directly.
+#[cfg(unix)]
+fn bind_api_listener(socket: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
+    match std::os::unix::net::UnixListener::bind(socket) {
+        Ok(listener) => Ok(listener),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AddrInUse
+                && std::os::unix::net::UnixStream::connect(socket).is_err() =>
+        {
+            let _ = std::fs::remove_file(socket);
+            std::os::unix::net::UnixListener::bind(socket)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(unix)]
 pub fn serve_api(
     socket: &Path,
@@ -64,22 +90,7 @@ pub fn serve_api(
     use crate::protocol::{Exited, Kind};
     use crate::transport::{Connection, Message, Side};
 
-    // A stale socket FILE (left by a supervisor that was killed) makes
-    // bind fail with EADDRINUSE even though nobody is listening. Probe:
-    // if nothing answers a connect, the file is stale — remove and rebind.
-    // If something answers, a live supervisor owns the socket and this one
-    // must not steal the path.
-    let listener = match std::os::unix::net::UnixListener::bind(socket) {
-        Ok(listener) => listener,
-        Err(error)
-            if error.kind() == std::io::ErrorKind::AddrInUse
-                && std::os::unix::net::UnixStream::connect(socket).is_err() =>
-        {
-            let _ = std::fs::remove_file(socket);
-            std::os::unix::net::UnixListener::bind(socket)?
-        }
-        Err(error) => return Err(error),
-    };
+    let listener = bind_api_listener(socket)?;
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let agent_fd = agent_fd.clone();
@@ -2111,5 +2122,42 @@ mod tests {
                 "{text} names no process"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_live_listener_owns_the_socket_and_is_not_stolen() {
+        // The `connect(socket).is_ok()` side of the guard: someone is
+        // listening, so a second bind must fail with AddrInUse and the
+        // existing socket must be left alone. (Guard -> true would delete
+        // the live socket and rebind; the mutant survived because nothing
+        // drove this.)
+        let dir = scratch("api-live");
+        let socket = dir.join("api.sock");
+        let first = bind_api_listener(&socket).expect("first bind");
+        let second = bind_api_listener(&socket);
+        assert!(
+            matches!(&second, Err(e) if e.kind() == std::io::ErrorKind::AddrInUse),
+            "a live listener must win: {second:?}"
+        );
+        assert!(socket.exists(), "the live socket file was removed");
+        drop(first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_socket_file_is_removed_and_rebound() {
+        // The `connect(socket).is_err()` side: the file exists but nobody
+        // answers, so it is stale — remove and rebind must succeed.
+        // (Guard -> false would return AddrInUse forever.)
+        let dir = scratch("api-stale");
+        let socket = dir.join("api.sock");
+        let first = bind_api_listener(&socket).expect("first bind");
+        drop(first); // listener gone, socket file remains
+        assert!(socket.exists());
+        let second = bind_api_listener(&socket).expect("stale socket must be reclaimed");
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -268,6 +268,17 @@ pub fn ensure_image(
     policy: &Policy,
     exec: &crate::exec::ExecSpec,
 ) -> Result<crate::boot::Image, StartError> {
+    ensure_image_with_wait(context, policy, exec, BUILD_WAIT)
+}
+
+/// `ensure_image` with the wait for a concurrent build as a parameter, so
+/// the lock-contention path is testable without waiting 30 minutes.
+fn ensure_image_with_wait(
+    context: &Context,
+    policy: &Policy,
+    exec: &crate::exec::ExecSpec,
+    wait: std::time::Duration,
+) -> Result<crate::boot::Image, StartError> {
     let (image, provenance) =
         crate::boot::Image::find_for(&context.rachna_root, exec).map_err(StartError::Boot)?;
     if !provenance.needs_build() {
@@ -301,7 +312,7 @@ pub fn ensure_image(
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             // Someone else holds the lock: wait for their build to land.
-            if wait_for_image(&dir, std::time::Duration::from_secs(1), BUILD_WAIT) {
+            if wait_for_image(&dir, std::time::Duration::from_secs(1), wait) {
                 let (image, provenance) = crate::boot::Image::find_for(&context.rachna_root, exec)
                     .map_err(StartError::Boot)?;
                 if provenance == crate::boot::Provenance::Project {
@@ -1962,6 +1973,107 @@ mod tests {
         }
         let image = ensure_image(&context, &policy, &exec).expect("project image");
         assert!(image.kernel.starts_with(&project_dir));
+        let _ = std::fs::remove_dir_all(context.rachna_root.parent().expect("parent"));
+    }
+
+    #[test]
+    fn a_held_build_lock_makes_start_wait_and_then_report_it() {
+        // The `AlreadyExists` arm: another `start` holds `<dir>.lock`, so
+        // this one must WAIT and then report BuildWait — not try to build
+        // (guard -> false would return Build(Io(AlreadyExists)) instead)
+        // and not build anyway (guard -> true would swallow every error).
+        let context = context("lock-held");
+        std::fs::create_dir_all(&context.project_dir).expect("project dir");
+        let base = crate::layout::guest_dir(
+            &context.rachna_root,
+            crate::layout::GUEST_VERSION,
+            crate::boot::host_arch(),
+        );
+        std::fs::create_dir_all(&base).expect("base dir");
+        for name in ["Image", "initramfs.gz", "root.img"] {
+            std::fs::write(base.join(name), name.as_bytes()).expect(name);
+        }
+        let exec = crate::exec::ExecSpec {
+            packages: vec!["ripgrep".to_owned()],
+            ..crate::exec::ExecSpec::default()
+        };
+        let dir = crate::layout::project_guest_dir(
+            &context.rachna_root,
+            crate::layout::GUEST_VERSION,
+            crate::boot::host_arch(),
+            &exec.closure_key(),
+        );
+        // The other process's lock, with no image ever landing.
+        std::fs::write(format!("{}.lock", dir.display()), b"pid 1").expect("lock");
+        let policy = policy(Tier::None, Vec::new());
+        let error = ensure_image_with_wait(
+            &context,
+            &policy,
+            &exec,
+            std::time::Duration::from_millis(150),
+        )
+        .expect_err("must not build while the lock is held");
+        assert!(
+            matches!(error, StartError::BuildWait { .. }),
+            "expected BuildWait, got {error:?}"
+        );
+        assert!(error.to_string().contains("still"), "{error}");
+        let _ = std::fs::remove_dir_all(context.rachna_root.parent().expect("parent"));
+    }
+
+    #[test]
+    fn a_lock_error_that_is_not_already_exists_is_not_treated_as_a_held_lock() {
+        // The other direction of the same guard: EACCES (here: the guests
+        // dir is read-only) must surface as a build IO error, not as
+        // "someone else holds the lock" — which would wait 30 minutes and
+        // then blame a lock that does not exist.
+        let context = context("lock-eacces");
+        std::fs::create_dir_all(&context.project_dir).expect("project dir");
+        let base = crate::layout::guest_dir(
+            &context.rachna_root,
+            crate::layout::GUEST_VERSION,
+            crate::boot::host_arch(),
+        );
+        std::fs::create_dir_all(&base).expect("base dir");
+        for name in ["Image", "initramfs.gz", "root.img"] {
+            std::fs::write(base.join(name), name.as_bytes()).expect(name);
+        }
+        let guests = base.parent().expect("guests dir").to_path_buf();
+        let mut perms = std::fs::metadata(&guests).expect("meta").permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o555);
+        }
+        std::fs::set_permissions(&guests, perms).expect("chmod");
+        let exec = crate::exec::ExecSpec {
+            packages: vec!["ripgrep".to_owned()],
+            ..crate::exec::ExecSpec::default()
+        };
+        let policy = policy(Tier::None, Vec::new());
+        let result = ensure_image_with_wait(
+            &context,
+            &policy,
+            &exec,
+            std::time::Duration::from_millis(150),
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&guests).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&guests, perms).expect("chmod back");
+        }
+        match result {
+            Err(StartError::Build(crate::boot::BuildError::Io(error))) => {
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "{error}"
+                );
+            }
+            other => panic!("expected Build(Io(PermissionDenied)), got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(context.rachna_root.parent().expect("parent"));
     }
 

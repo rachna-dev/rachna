@@ -179,6 +179,23 @@ mod tests {
     }
 
     #[test]
+    fn remote_error_messages_say_what_failed() {
+        // A Display impl that prints nothing is invisible in logs and CLI
+        // errors; the mutation sweep found exactly that mutant surviving.
+        let closed = RemoteError::ClosedWithoutExit.to_string();
+        assert!(closed.contains("without an exit code"), "{closed}");
+        let transport = RemoteError::from(crate::transport::TransportError::Io(
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe gone"),
+        ))
+        .to_string();
+        assert!(
+            transport.contains("connection to the guest failed"),
+            "{transport}"
+        );
+        assert!(transport.contains("pipe gone"), "{transport}");
+    }
+
+    #[test]
     fn exec_streams_output_and_returns_the_exit_code() {
         let (mut host, agent) = pair();
         let mut out = Vec::new();

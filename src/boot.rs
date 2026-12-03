@@ -2017,6 +2017,64 @@ mod tests {
     }
 
     #[test]
+    fn build_error_messages_name_the_stage_and_the_cause() {
+        // A Display impl that prints nothing would make every build failure
+        // read as an empty `rachna: ` line; the mutation sweep found exactly
+        // that mutant (fmt -> Ok(default)) surviving.
+        let cases: Vec<(BuildError, &str)> = vec![
+            (
+                BuildError::Pin {
+                    stderr: "dns failed".into(),
+                },
+                "pinned nixpkgs",
+            ),
+            (
+                BuildError::Plan(crate::closure::PlanError::Bare),
+                "no packages",
+            ),
+            (
+                BuildError::WouldCompile(vec!["jq-1.8.2".into()]),
+                "jq-1.8.2",
+            ),
+            (
+                BuildError::WouldCompile(vec!["jq-1.8.2".into()]),
+                "does not compile",
+            ),
+            (
+                BuildError::Build {
+                    stderr: "out of disk".into(),
+                },
+                "out of disk",
+            ),
+            (BuildError::NoStorePath, "no store path"),
+            (
+                BuildError::Assemble {
+                    why: "exit 1".into(),
+                },
+                "assembly failed",
+            ),
+            (
+                BuildError::StillMissing {
+                    dir: PathBuf::from("/tmp/x"),
+                },
+                "/tmp/x",
+            ),
+            (
+                BuildError::Io(std::io::Error::other("io broke")),
+                "io broke",
+            ),
+        ];
+        for (error, needle) in cases {
+            let text = error.to_string();
+            assert!(!text.is_empty(), "{error:?} printed nothing");
+            assert!(
+                text.contains(needle),
+                "{error:?} -> {text:?} lacks {needle:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_prebuilt_agent_is_found_under_libexec_only_when_present() {
         let root = scratch("agent");
         let script = builder_script().expect("script");

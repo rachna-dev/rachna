@@ -198,4 +198,19 @@ exclude_re = [
   # gap. Excluded by NAME; the sibling arms (`[other]`, `[]`) ARE killed by
   # `add_package_parses_and_a_single_unknown_noun_is_named`.
   "replace match guard .* != \"package\" with true in parse_add",
+  # `src/backend/macos_vm.rs` — the VZ binding — is `cfg(target_os =
+  # "macos")` at the module level (src/backend.rs), and mutants-full runs on
+  # ubuntu-latest. cargo-mutants mutates source text regardless of cfg, so
+  # on Linux every mutant in that file builds fine (the module is not
+  # compiled) and tests pass: structurally unkillable THERE, not untested.
+  # The module compiles only on a Mac, where the binary e2e tests
+  # (tests/cli_binary.rs) boot a real VM through exactly these functions.
+  # Same class as `binary_has_entitlement` above; excluded by NAME so any
+  # future type shared with compiled-on-Linux code still gets mutated.
+  "in Guest::",
+  "replace Guest::",
+  "delete match arm .* in Guest::state",
+  "impl std::fmt::Display for VmError",
+  "impl std::fmt::Debug for Guest",
+  "impl std::fmt::Display for MountProblem",
 ]
