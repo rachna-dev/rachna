@@ -63,11 +63,36 @@
       nixosConfigurations = {
         x86_64-linux = nixpkgs.lib.nixosSystem {
           system = "x86_64-linux";
-          modules = [ ./guest.nix ];
+          modules = [
+            ./root-format.nix
+            ./guest.nix
+          ];
         };
         aarch64-linux = nixpkgs.lib.nixosSystem {
           system = "aarch64-linux";
-          modules = [ ./guest.nix ];
+          modules = [
+            ./root-format.nix
+            ./guest.nix
+          ];
+        };
+        # The VZ layout, exposed as a configuration too so its fileSystems
+        # are evaluable directly (`nix eval ./guest#nixosConfigurations.
+        # aarch64-linux-ext4.config.fileSystems`).
+        x86_64-linux-ext4 = nixpkgs.lib.nixosSystem {
+          system = "x86_64-linux";
+          modules = [
+            ./root-format.nix
+            ./guest.nix
+            ./guest-ext4.nix
+          ];
+        };
+        aarch64-linux-ext4 = nixpkgs.lib.nixosSystem {
+          system = "aarch64-linux";
+          modules = [
+            ./root-format.nix
+            ./guest.nix
+            ./guest-ext4.nix
+          ];
         };
       };
 
@@ -283,13 +308,7 @@
           # macOS.
           vz-image-ext4 =
             let
-              guestExt4 = nixpkgs.lib.nixosSystem {
-                inherit system;
-                modules = [
-                  ./guest.nix
-                  ./guest-ext4.nix
-                ];
-              };
+              guestExt4 = self.nixosConfigurations."${system}-ext4";
               ext4Kernel = guestExt4.config.boot.kernelPackages.kernel;
               disk = pkgs.callPackage "${nixpkgs}/nixos/lib/make-disk-image.nix" {
                 config = guestExt4.config;

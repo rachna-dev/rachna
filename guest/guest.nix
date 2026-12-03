@@ -90,33 +90,35 @@
     "ext4"
   ];
 
-  # WHICH ROOT DISK. `squashfs` is the default: the closure as a read-only
+  # WHICH ROOT DISK is `config.rachna.rootDiskFormat`, declared in
+  # root-format.nix (a module with `options` cannot also carry direct config
+  # attrs — measured). `squashfs` is the default: the closure as a read-only
   # squashfs on /dev/vda, overlaid with a RAM upper (the NixOS-ISO shape,
   # `00` §7 Layer C). `ext4` is for Apple's Virtualization.framework, which
   # attaches ONLY raw block devices — measured: attaching the squashfs
   # root.img fails with "the storage device attachment is invalid" — so the
   # ext4 layout puts the whole closure on a plain ext4 /dev/vda.
-  options.rachna.rootDiskFormat = lib.mkOption {
-    type = lib.types.enum [
-      "squashfs"
-      "ext4"
-    ];
-    default = "squashfs";
-    description = "Root disk format: squashfs (default, CH/vz-image) or ext4 (VZ, raw block device).";
-  };
 
-  fileSystems."/" = lib.mkIf (config.rachna.rootDiskFormat == "squashfs") {
-    device = "tmpfs";
-    fsType = "tmpfs";
-    options = [ "mode=0755" ];
-  };
+  # ONE definition of `fileSystems."/"` — two syntactic definitions of the
+  # same leaf are an "already defined" eval error even under mkIf (measured),
+  # so the format chooses the VALUE, not the statement.
+  fileSystems."/" =
+    if config.rachna.rootDiskFormat == "ext4" then
+      {
+        device = "/dev/vda";
+        fsType = "ext4";
+        neededForBoot = true;
+      }
+    else
+      {
+        device = "tmpfs";
+        fsType = "tmpfs";
+        options = [ "mode=0755" ];
+      };
 
-  fileSystems."/" = lib.mkIf (config.rachna.rootDiskFormat == "ext4") {
-    device = "/dev/vda";
-    fsType = "ext4";
-    neededForBoot = true;
-  };
-
+  # The squashfs layout's store plumbing. Each leaf is defined exactly once,
+  # under mkIf; whether mkIf on a leaf VALUE is discharged is verified by
+  # evaluating the ext4 config below in CI's build, which must not see these.
   # The immutable half: this project's closure, read-only, first disk.
   # Shared across projects (`08` §4.1.1) — 493 MB once rather than per
   # project, which a writable image could not do.
