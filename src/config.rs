@@ -1459,4 +1459,34 @@ mod tests {
             .to_string();
         assert_eq!(rendered.lines().count(), 2, "{rendered}");
     }
+
+    #[test]
+    fn a_secret_name_must_be_a_valid_env_var_name() {
+        // Kills the `&&`/`==` mutants in `secret_grants`' validation chain:
+        // `&&` -> `||` accepts "", "1X", "A-B"; `==` -> `!=` on `c == '_'`
+        // rejects "_OK" / "A_B".
+        let good = parsed(
+            r#"{ "tier": "none", "profile": "development", "secrets": [ "GITHUB_TOKEN", "_PRIVATE", "A_B" ] }"#,
+        );
+        let names: Vec<&str> = good
+            .grants
+            .iter()
+            .filter_map(|g| match g {
+                Grant::Secret { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["GITHUB_TOKEN", "_PRIVATE", "A_B"]);
+
+        for bad in [r#""""#, r#""1X""#, r#""A-B""#] {
+            let json =
+                format!(r#"{{ "tier": "none", "profile": "development", "secrets": [ {bad} ] }}"#);
+            let errs = errors(&json);
+            assert!(
+                errs.iter()
+                    .any(|e| e.to_string().contains("environment variable name")),
+                "{bad} must be rejected, got {errs:?}"
+            );
+        }
+    }
 }

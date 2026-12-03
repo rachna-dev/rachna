@@ -213,4 +213,11 @@ exclude_re = [
   "impl std::fmt::Display for VmError",
   "impl std::fmt::Debug for Guest",
   "impl std::fmt::Display for MountProblem",
+  # `boot::network_attachment` is `cfg(all(unix, target_os = "macos"))` —
+  # same class as the macos_vm module above: on the Linux sweep the body is
+  # not compiled, so `-> None` / `Some(Default::default())` / `delete !`
+  # cannot be killed there. On a Mac the function runs at every networked
+  # launch through the binary e2e tests.
+  "in network_attachment\\b",
+  "replace network_attachment ->",
 ]

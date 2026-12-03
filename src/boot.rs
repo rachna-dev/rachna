@@ -859,12 +859,83 @@ impl std::error::Error for BuildError {}
 /// # Errors
 ///
 /// Any step failing, with the stage named.
+/// Pure half of the pin resolution. Extracted from `build_project_image`
+/// because the sweep found the match guard `usable_output(output.ok, …)`
+/// replaced with `true`/`false` surviving — nothing drove it without a real
+/// `nix`, and the fast mutation gate excludes real-nix tests for time.
+fn pin_from_output(output: crate::closure::NixOutput) -> Result<PathBuf, BuildError> {
+    use crate::closure::usable_output;
+    if usable_output(output.ok, &output.stdout) {
+        Ok(PathBuf::from(output.stdout.trim()))
+    } else {
+        Err(BuildError::Pin {
+            stderr: output.stderr,
+        })
+    }
+}
+
+/// Pure half of the dry-run precheck (same extraction reason: `!…is_empty()`
+/// with the `!` deleted survived).
+fn require_nothing_to_compile(to_compile: Vec<String>) -> Result<(), BuildError> {
+    if to_compile.is_empty() {
+        Ok(())
+    } else {
+        Err(BuildError::WouldCompile(to_compile))
+    }
+}
+
+/// Pure half of the build invocation (`Ok(output) if output.ok` guards
+/// replaced with `true`/`false` survived for the same reason).
+fn build_output(
+    output: crate::closure::NixOutput,
+) -> Result<crate::closure::NixOutput, BuildError> {
+    if output.ok {
+        Ok(output)
+    } else {
+        Err(BuildError::Build {
+            stderr: output.stderr,
+        })
+    }
+}
+
+/// Pure half of the store-path parsing (the `-man`/`-doc`/empty filters).
+fn store_paths_from_stdout(stdout: &str) -> Vec<&str> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !line.ends_with("-man") && !line.ends_with("-doc"))
+        .collect()
+}
+
+/// Pure half of the entrypoint choice (`name == "dev"` flipped survived).
+fn dev_entrypoint(exec: &crate::exec::ExecSpec) -> String {
+    exec.entrypoints
+        .iter()
+        .find(|(name, _)| name == "dev")
+        .or_else(|| exec.entrypoints.first())
+        .map(|(_, command)| command.clone())
+        .unwrap_or_default()
+}
+
+/// Pure half of the final status match (`status.success()` guards replaced
+/// with `true`/`false` survived).
+fn check_assemble(status: std::process::ExitStatus) -> Result<(), BuildError> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(BuildError::Assemble {
+            why: format!("exit {status}"),
+        })
+    }
+}
+
 pub fn build_project_image(
     rachna_root: &Path,
     exec: &crate::exec::ExecSpec,
     policy: &crate::decide::Policy,
 ) -> Result<Image, BuildError> {
-    use crate::closure::{spawn, usable_output, would_compile, BuildPlan};
+    use crate::closure::{spawn, would_compile, BuildPlan};
 
     // THE PIN, RESOLVED TO A STORE PATH. `layout` owns the full revision;
     // `nix eval <flake>#path` turns it into a path. A download, not a
@@ -877,14 +948,7 @@ pub fn build_project_image(
         ],
         &["NIX_PATH"],
     ) {
-        Ok(output) if usable_output(output.ok, &output.stdout) => {
-            PathBuf::from(output.stdout.trim())
-        }
-        Ok(output) => {
-            return Err(BuildError::Pin {
-                stderr: output.stderr,
-            })
-        }
+        Ok(output) => pin_from_output(output)?,
         Err(why) => return Err(BuildError::Assemble { why }),
     };
 
@@ -895,18 +959,11 @@ pub fn build_project_image(
     let dry = spawn(&plan.dry_run_args(), plan.cleared_env())
         .map_err(|why| BuildError::Assemble { why })?;
     let to_compile = would_compile(&dry.stderr, plan.closure_key());
-    if !to_compile.is_empty() {
-        return Err(BuildError::WouldCompile(to_compile));
-    }
+    require_nothing_to_compile(to_compile)?;
 
     println!("building {} package(s)", exec.packages.len());
     let built = match spawn(plan.args(), plan.cleared_env()) {
-        Ok(output) if output.ok => output,
-        Ok(output) => {
-            return Err(BuildError::Build {
-                stderr: output.stderr,
-            })
-        }
+        Ok(output) => build_output(output)?,
         Err(why) => return Err(BuildError::Assemble { why }),
     };
 
@@ -914,13 +971,7 @@ pub fn build_project_image(
     // because a Mac cannot build a Linux `buildEnv`. `-man`/`-doc`
     // outputs are dropped — `nix build` prints every output of a
     // multi-output package.
-    let store_paths: Vec<&str> = built
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .filter(|line| !line.ends_with("-man") && !line.ends_with("-doc"))
-        .collect();
+    let store_paths: Vec<&str> = store_paths_from_stdout(&built.stdout);
     if store_paths.is_empty() {
         return Err(BuildError::NoStorePath);
     }
@@ -949,13 +1000,7 @@ pub fn build_project_image(
     );
 
     // AND THEN THE IMAGE, because a closure on disk is not runnable.
-    let entrypoint = exec
-        .entrypoints
-        .iter()
-        .find(|(name, _)| name == "dev")
-        .or_else(|| exec.entrypoints.first())
-        .map(|(_, command)| command.clone())
-        .unwrap_or_default();
+    let entrypoint = dev_entrypoint(exec);
 
     println!("assembling the guest image");
     let script = builder_script().map_err(BuildError::Io)?;
@@ -983,12 +1028,7 @@ pub fn build_project_image(
         builder.env("RACHNA_GUEST_AGENT", agent);
     }
     match builder.status() {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            return Err(BuildError::Assemble {
-                why: format!("exit {status}"),
-            })
-        }
+        Ok(status) => check_assemble(status)?,
         Err(error) => {
             return Err(BuildError::Assemble {
                 why: format!("cannot run {}: {error}", script.path().display()),
@@ -2088,6 +2128,125 @@ mod tests {
         let agent = libexec.join(format!("rachna-guest-agent-{}", host_arch()));
         std::fs::write(&agent, b"ELF").expect("agent");
         assert_eq!(script.prebuilt_agent(&root), Some(agent));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn nix_output(ok: bool, stdout: &str, stderr: &str) -> crate::closure::NixOutput {
+        crate::closure::NixOutput {
+            ok,
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        }
+    }
+
+    #[test]
+    fn pin_resolution_needs_a_successful_non_empty_output() {
+        // Kills the `usable_output(…)` guard mutants at the old call site:
+        // `true` accepts a failed/empty eval, `false` rejects a good one.
+        let good = pin_from_output(nix_output(true, "/nix/store/abc-nixpkgs\n", ""));
+        assert_eq!(good.expect("ok"), PathBuf::from("/nix/store/abc-nixpkgs"));
+        assert!(matches!(
+            pin_from_output(nix_output(false, "", "boom")),
+            Err(BuildError::Pin { .. })
+        ));
+        assert!(matches!(
+            pin_from_output(nix_output(true, "  \n", "")),
+            Err(BuildError::Pin { .. })
+        ));
+    }
+
+    #[test]
+    fn the_dry_run_precheck_rejects_anything_that_would_compile() {
+        // Kills `delete !` on `!to_compile.is_empty()`.
+        assert!(require_nothing_to_compile(vec![]).is_ok());
+        assert!(matches!(
+            require_nothing_to_compile(vec!["hello".to_owned()]),
+            Err(BuildError::WouldCompile(_))
+        ));
+    }
+
+    #[test]
+    fn a_failed_build_reports_its_stderr() {
+        // Kills the `output.ok` match-guard mutants.
+        assert!(build_output(nix_output(true, "/nix/store/x", "")).is_ok());
+        assert!(matches!(
+            build_output(nix_output(false, "", "error: nope")),
+            Err(BuildError::Build { .. })
+        ));
+    }
+
+    #[test]
+    fn store_paths_skip_man_doc_and_blank_lines() {
+        // Kills the filter mutants (`!`, `&&` in the -man/-doc filter).
+        let paths = store_paths_from_stdout(
+            "\n/nix/store/a-hello\n/nix/store/b-hello-man\n/nix/store/c-hello-doc\n\n",
+        );
+        assert_eq!(paths, vec!["/nix/store/a-hello"]);
+    }
+
+    #[test]
+    fn the_dev_entrypoint_wins_over_others() {
+        // Kills `name == "dev"` flipped to `!=`.
+        let with = |entrypoints: Vec<(&str, &str)>| crate::exec::ExecSpec {
+            entrypoints: entrypoints
+                .into_iter()
+                .map(|(n, c)| (n.to_owned(), c.to_owned()))
+                .collect(),
+            ..crate::exec::ExecSpec::default()
+        };
+        assert_eq!(
+            dev_entrypoint(&with(vec![("serve", "serve.sh"), ("dev", "dev.sh")])),
+            "dev.sh"
+        );
+        assert_eq!(
+            dev_entrypoint(&with(vec![("serve", "serve.sh")])),
+            "serve.sh"
+        );
+        assert_eq!(dev_entrypoint(&with(vec![])), "");
+    }
+
+    #[test]
+    fn the_assemble_status_must_be_success() {
+        // Kills the `status.success()` guard mutants. ExitStatus cannot be
+        // constructed, so real one-shot commands provide it.
+        let ok = std::process::Command::new("true")
+            .status()
+            .expect("true runs");
+        let bad = std::process::Command::new("false")
+            .status()
+            .expect("false runs");
+        assert!(check_assemble(ok).is_ok());
+        assert!(matches!(
+            check_assemble(bad),
+            Err(BuildError::Assemble { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_project_dir_is_not_shared_twice() {
+        // Kills `||` -> `&&` in the project-dir dedup: here only the SECOND
+        // side of the `||` holds (canonicalized host_path == canonicalized
+        // project_dir, but != the raw symlink path), so the `&&` mutant
+        // fails to skip and adds a duplicate share.
+        let root = scratch("dupe-link");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).expect("real dir");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let mut policy = policy();
+        policy.grants = vec![crate::grant::Grant::Filesystem {
+            path: link.clone(),
+            target: None,
+            access: crate::decision::Access::ReadWrite,
+        }];
+        let shares = shares_for(&policy, &link, Path::new("/home/x"));
+        assert_eq!(
+            shares.len(),
+            1,
+            "only the workspace: the symlinked project dir must dedup, got {shares:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

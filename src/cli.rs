@@ -1610,6 +1610,15 @@ mod tests {
             matches!(&one, CliError::UnknownNoun { given, expected, .. } if given == "service" && *expected == "package"),
             "{one:?}"
         );
+        // `add package` with no name: deleting the `[other]` arm would send
+        // this to the `_` catch-all (TooManyArguments) instead, because
+        // `[other, ..] if *other != "package"` rejects "package" — so this
+        // assertion is what kills `delete match arm [other] in parse_add`.
+        let bare = parse(&["rachna", "add", "package"]).expect_err("no name");
+        assert!(
+            matches!(&bare, CliError::UnknownNoun { given, .. } if given == "package"),
+            "{bare:?}"
+        );
     }
 
     #[test]
