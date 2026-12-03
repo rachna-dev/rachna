@@ -310,15 +310,39 @@
             let
               guestExt4 = self.nixosConfigurations."${system}-ext4";
               ext4Kernel = guestExt4.config.boot.kernelPackages.kernel;
-              disk = pkgs.callPackage "${nixpkgs}/nixos/lib/make-disk-image.nix" {
-                config = guestExt4.config;
-                partitionTableType = "none";
-                fsType = "ext4";
-                format = "raw";
-                installBootLoader = false;
-                copyChannel = false;
-                baseName = "root";
-              };
+              # The bare ext4 root, built WITHOUT make-disk-image: that path
+              # goes through vmTools.runInLinuxVM, whose qemu requires the
+              # `kvm` system feature — which the aarch64 GitHub runners do
+              # not have (measured: "a 'aarch64-linux' with features {kvm}
+              # is required"). mkfs.ext4 -d populates an image from a
+              # directory with no VM, no loop mount and no qemu.
+              disk =
+                pkgs.runCommand "rachna-ext4-root"
+                  {
+                    nativeBuildInputs = with pkgs; [
+                      coreutils
+                      e2fsprogs
+                    ];
+                  }
+                  ''
+                    mkdir -p $out
+                    staging=$TMPDIR/staging
+                    mkdir -p "$staging"
+                    # The whole closure at its store paths. Plain `cp -r`
+                    # keeps the toplevel's symlinks (e.g. /bin -> /nix/store/…)
+                    # as symlinks; the targets are in the closure too.
+                    while IFS= read -r p; do
+                      mkdir -p "$staging$(dirname "$p")"
+                      cp -r --no-preserve=mode,ownership "$p" "$staging$p"
+                    done < ${pkgs.writeClosure [ guestExt4.config.system.build.toplevel ]}
+                    # Size: apparent bytes of the tree + 30% slack + a 512 MiB
+                    # floor, in 4 KiB blocks.
+                    bytes=$(du -sb --apparent-size "$staging" | cut -f1)
+                    blocks=$(( bytes / 4096 * 13 / 10 + 131072 ))
+                    truncate -s $(( blocks * 4096 )) $out/root.img
+                    mkfs.ext4 -q -F -b 4096 -d "$staging" $out/root.img
+                    test -s $out/root.img
+                  '';
             in
             pkgs.runCommand "rachna-vz-image-ext4"
               {
