@@ -240,6 +240,21 @@ jobs:
           echo "GUEST_OUT=$out" >> "$GITHUB_ENV"
           ls -la "$out"
 
+      # The VZ variant of the same guest: an ext4 root instead of a
+      # squashfs one, because Virtualization.framework attaches ONLY raw
+      # block devices (measured: the squashfs root.img is rejected with
+      # "the storage device attachment is invalid"). Same closure, so the
+      # second build reuses everything the first one put in /nix/store —
+      # what it adds is the disk image itself.
+      - name: build the VZ ext4 guest
+        run: |
+          out=$(nix build --no-link --print-out-paths \
+            "./guest#packages.${{ matrix.arch }}-linux.vz-image-ext4")
+          test -n "$out" || { echo "nix build printed no path" >&2; exit 1; }
+          echo "GUEST_EXT4_OUT=$out" >> "$GITHUB_ENV"
+          ls -la "$out"
+          df -h / | tail -1
+
       # The derivation already asserts non-empty files and the kernel
       # magic, so this checks the ARTEFACT SHAPE: the three names
       # `Image::find` requires, present and non-empty in one directory.
@@ -250,9 +265,12 @@ jobs:
           for f in Image initramfs.gz root.img; do
             test -s "$GUEST_OUT/$f" \
               || { echo "$f is missing or empty" >&2; exit 1; }
+            test -s "$GUEST_EXT4_OUT/$f" \
+              || { echo "ext4: $f is missing or empty" >&2; exit 1; }
           done
           file -b "$GUEST_OUT/Image"
-          du -h "$GUEST_OUT"/* | sort -h
+          file -b "$GUEST_EXT4_OUT/root.img"
+          du -h "$GUEST_OUT"/* "$GUEST_EXT4_OUT"/* | sort -h
 
       # Named `rachna-real-guest-…` so it cannot be confused with the
       # stand-in's archive, which carries the same version and arch. Both
@@ -279,12 +297,28 @@ jobs:
           shasum -a 256 "$name" > "$name.sha256"
           echo "REAL_ARCHIVE=$name" >> "$GITHUB_ENV"
 
+          # The ext4 variant under its own prefix, so `RACHNA_GUEST=real-ext4`
+          # in install.sh can pick it without guessing at glob order.
+          ext4_name="rachna-real-guest-ext4-$version-${{ matrix.arch }}.tar.gz"
+          install -d pack-ext4
+          cp -L "$GUEST_EXT4_OUT"/Image "$GUEST_EXT4_OUT"/initramfs.gz \
+            "$GUEST_EXT4_OUT"/root.img "$GUEST_EXT4_OUT"/cmdline pack-ext4/
+          ( cd pack-ext4 && sha256sum Image initramfs.gz root.img cmdline \
+              > SHA256SUMS && cat SHA256SUMS )
+          tar -C pack-ext4 -czf "$ext4_name" \
+            Image initramfs.gz root.img cmdline SHA256SUMS
+          ls -la "$ext4_name"
+          shasum -a 256 "$ext4_name" > "$ext4_name.sha256"
+          echo "REAL_EXT4_ARCHIVE=$ext4_name" >> "$GITHUB_ENV"
+
       - uses: actions/upload-artifact@v4
         with:
           name: rachna-real-guest-${{ matrix.arch }}
           path: |
             ${{ env.REAL_ARCHIVE }}
             ${{ env.REAL_ARCHIVE }}.sha256
+            ${{ env.REAL_EXT4_ARCHIVE }}
+            ${{ env.REAL_EXT4_ARCHIVE }}.sha256
           retention-days: 14
 
   release:
@@ -327,6 +361,8 @@ jobs:
             rachna-guest-agent-*
             rachna-real-guest-*.tar.gz
             rachna-real-guest-*.tar.gz.sha256
+            rachna-real-guest-ext4-*.tar.gz
+            rachna-real-guest-ext4-*.tar.gz.sha256
           body: |
             Guest images for Rachna.
 

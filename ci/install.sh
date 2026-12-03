@@ -39,22 +39,27 @@ GUEST_VERSION="26.11-3181085"
 #                        (a Node app on Postgres) rather than a declared
 #                        service set.
 #
-#   rachna-real-guest-…  `guest/guest.nix` built for real: a NixOS system
-#                        with systemd, `services.postgresql` as a DECLARED
-#                        service, and `devenv` in the image. ~637 MB. This
-#                        is the guest Rachna is designed around — and it has
-#                        never been booted, only built and verified
-#                        structurally.
+#   rachna-real-guest-…       `guest/guest.nix` built for real, squashfs
+#                             root (the Cloud Hypervisor shape). A NixOS
+#                             system with systemd and declared services.
 #
-# So the default stays the proven one. `RACHNA_GUEST=real` opts in, because
+#   rachna-real-guest-ext4-…  the SAME guest as a bare ext4 disk, which is
+#                             the only root shape Virtualization.framework
+#                             attaches on macOS — measured: the squashfs
+#                             root.img is rejected with "the storage device
+#                             attachment is invalid". This is the one to
+#                             use on a Mac: `RACHNA_GUEST=real-ext4`.
+#
+# So the default stays the proven one. `RACHNA_GUEST=real*` opts in, because
 # the alternative — shipping an unbooted image as the default — is how a
 # user's first `rachna start` becomes the thing that discovers it does not
 # work.
 GUEST_KIND="${RACHNA_GUEST:-standin}"
 case "$GUEST_KIND" in
-  standin) GUEST_ARCHIVE_PREFIX="rachna-guest" ;;
-  real)    GUEST_ARCHIVE_PREFIX="rachna-real-guest" ;;
-  *) printf '\nrachna: RACHNA_GUEST must be standin or real, got %s\n' \
+  standin)    GUEST_ARCHIVE_PREFIX="rachna-guest" ;;
+  real)       GUEST_ARCHIVE_PREFIX="rachna-real-guest" ;;
+  real-ext4)  GUEST_ARCHIVE_PREFIX="rachna-real-guest-ext4" ;;
+  *) printf '\nrachna: RACHNA_GUEST must be standin, real or real-ext4, got %s\n' \
        "$GUEST_KIND" >&2; exit 1 ;;
 esac
 
@@ -171,14 +176,20 @@ guest_dir="$HOME/.rachna/guests/$GUEST_VERSION-$arch"
 if [ -f "$guest_dir/root.img" ]; then
   say "guest image already present"
 else
-  if [ "$GUEST_KIND" = real ]; then
-    say "downloading the REAL NixOS guest image (~637 MB)"
-    printf '  this image is built and verified but has not been booted;\n'
-    # shellcheck disable=SC2016  # literal backticks, naming a variable
-    printf '  `RACHNA_GUEST=standin` installs the proven one instead.\n'
-  else
-    say "downloading the guest image (~143 MB)"
-  fi
+  case "$GUEST_KIND" in
+    real)
+      say "downloading the REAL NixOS guest image (~637 MB, squashfs root)"
+      # shellcheck disable=SC2016  # literal backticks, naming a variable
+      printf '  on a Mac use `RACHNA_GUEST=real-ext4` — VZ attaches raw block\n'
+      printf '  devices only, and rejects the squashfs root.\n'
+      ;;
+    real-ext4)
+      say "downloading the REAL NixOS guest image for VZ (ext4 root, larger)"
+      ;;
+    *)
+      say "downloading the guest image (~143 MB)"
+      ;;
+  esac
   # The VERSIONED name, matching what `guest.yml` publishes. An unversioned
   # one would hand this binary whatever image the latest release carries —
   # and the binary only looks in `guests/$GUEST_VERSION-$arch`, so a newer
@@ -210,12 +221,19 @@ else
   else
     printf '  no %s guest image published for %s yet.\n' \
       "$GUEST_KIND" "$arch"
-    if [ "$GUEST_KIND" = real ]; then
-      printf '  build one:  nix build ./guest#packages.%s-linux.vz-image\n' \
-        "$arch"
-    else
-      printf '  build one locally:  bash ci/build-guest.sh\n'
-    fi
+    case "$GUEST_KIND" in
+      real)
+        printf '  build one:  nix build ./guest#packages.%s-linux.vz-image\n' \
+          "$arch"
+        ;;
+      real-ext4)
+        printf '  build one:  nix build ./guest#packages.%s-linux.vz-image-ext4\n' \
+          "$arch"
+        ;;
+      *)
+        printf '  build one locally:  bash ci/build-guest.sh\n'
+        ;;
+    esac
   fi
 fi
 

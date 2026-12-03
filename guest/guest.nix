@@ -27,12 +27,14 @@
     "9p"
     "fuse"
     "overlay"
-    # The root is a squashfs (`00` §7 Layer C), so the initrd must be able to
-    # MOUNT one. Measured without these: the initrd finds /dev/vda, then
+    # The root is a squashfs in the default layout (`00` §7 Layer C) or an
+    # ext4 disk in the VZ layout — the initrd must be able to MOUNT whichever
+    # it is given. Measured without these: the initrd finds /dev/vda, then
     # fails "Dependency failed for Initrd File Systems" and drops to
     # emergency mode — the device is present and unmountable, which reads
     # like a missing disk rather than a missing module.
     "squashfs"
+    "ext4"
     "loop"
     "zstd"
   ];
@@ -43,6 +45,7 @@
   # disk. Forcing them guarantees the initrd can mount the root it is given.
   boot.initrd.kernelModules = [
     "squashfs"
+    "ext4"
     "virtio_blk"
     "virtiofs"
   ];
@@ -84,18 +87,40 @@
   boot.initrd.supportedFilesystems = [
     "squashfs"
     "overlay"
+    "ext4"
   ];
 
-  fileSystems."/" = {
+  # WHICH ROOT DISK. `squashfs` is the default: the closure as a read-only
+  # squashfs on /dev/vda, overlaid with a RAM upper (the NixOS-ISO shape,
+  # `00` §7 Layer C). `ext4` is for Apple's Virtualization.framework, which
+  # attaches ONLY raw block devices — measured: attaching the squashfs
+  # root.img fails with "the storage device attachment is invalid" — so the
+  # ext4 layout puts the whole closure on a plain ext4 /dev/vda.
+  options.rachna.rootDiskFormat = lib.mkOption {
+    type = lib.types.enum [
+      "squashfs"
+      "ext4"
+    ];
+    default = "squashfs";
+    description = "Root disk format: squashfs (default, CH/vz-image) or ext4 (VZ, raw block device).";
+  };
+
+  fileSystems."/" = lib.mkIf (config.rachna.rootDiskFormat == "squashfs") {
     device = "tmpfs";
     fsType = "tmpfs";
     options = [ "mode=0755" ];
   };
 
+  fileSystems."/" = lib.mkIf (config.rachna.rootDiskFormat == "ext4") {
+    device = "/dev/vda";
+    fsType = "ext4";
+    neededForBoot = true;
+  };
+
   # The immutable half: this project's closure, read-only, first disk.
   # Shared across projects (`08` §4.1.1) — 493 MB once rather than per
   # project, which a writable image could not do.
-  fileSystems."/nix/.ro-store" = {
+  fileSystems."/nix/.ro-store" = lib.mkIf (config.rachna.rootDiskFormat == "squashfs") {
     device = "/dev/vda";
     fsType = "squashfs";
     options = [
@@ -109,7 +134,7 @@
   # the memory budget, land in every snapshot (plaintext on Linux, `09` §4),
   # and carry overlayfs semantics. All three are why DURABLE DATA BELONGS ON
   # THE STATE VOLUME rather than here.
-  fileSystems."/nix/.rw-store" = {
+  fileSystems."/nix/.rw-store" = lib.mkIf (config.rachna.rootDiskFormat == "squashfs") {
     device = "tmpfs";
     fsType = "tmpfs";
     options = [ "mode=0755" ];
@@ -119,7 +144,7 @@
   # NixOS's first-class overlay option, not hand-rolled mount units — `19` §3
   # warns against fighting the module system, and the hand-rolled attempt is
   # what produced the topological loop above.
-  fileSystems."/nix/store" = {
+  fileSystems."/nix/store" = lib.mkIf (config.rachna.rootDiskFormat == "squashfs") {
     overlay = {
       lowerdir = [ "/nix/.ro-store" ];
       upperdir = "/nix/.rw-store/store";

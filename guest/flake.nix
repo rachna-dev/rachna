@@ -267,6 +267,89 @@
                                     > SHA256SUMS )
               '';
 
+          # THE VZ VARIANT: same guest, ext4 root instead of squashfs.
+          #
+          # Virtualization.framework attaches ONLY raw block devices —
+          # measured: attaching the squashfs root.img fails with "the storage
+          # device attachment is invalid" — so on macOS the closure goes on a
+          # plain ext4 /dev/vda (`rachna.rootDiskFormat = "ext4"`, see
+          # guest-ext4.nix and the option in guest.nix). This is the standard
+          # nixos-generators path: make-disk-image with `partitionTableType =
+          # "none"` writes a bare (unpartitioned) ext4 image of the whole
+          # closure, which is exactly what VZ can attach.
+          #
+          # The filenames are the SAME contract as `vz-image` above —
+          # `boot.rs` must not learn a second layout to boot the real guest on
+          # macOS.
+          vz-image-ext4 =
+            let
+              guestExt4 = nixpkgs.lib.nixosSystem {
+                inherit system;
+                modules = [
+                  ./guest.nix
+                  ./guest-ext4.nix
+                ];
+              };
+              ext4Kernel = guestExt4.config.boot.kernelPackages.kernel;
+              disk = pkgs.callPackage "${nixpkgs}/nixos/lib/make-disk-image.nix" {
+                config = guestExt4.config;
+                partitionTableType = "none";
+                fsType = "ext4";
+                format = "raw";
+                installBootLoader = false;
+                copyChannel = false;
+                baseName = "root";
+              };
+            in
+            pkgs.runCommand "rachna-vz-image-ext4"
+              {
+                nativeBuildInputs = with pkgs; [
+                  gzip
+                  e2fsprogs
+                ];
+              }
+              ''
+                mkdir -p $out
+
+                # Same kernel rule as `vz-image`: as shipped, under the name
+                # the host looks for.
+                if [ -f ${ext4Kernel}/Image ]; then
+                  cp ${ext4Kernel}/Image $out/Image
+                else
+                  cp ${ext4Kernel}/bzImage $out/Image
+                fi
+
+                cp ${guestExt4.config.system.build.initialRamdisk}/initrd \
+                  $out/initramfs.gz
+
+                # The bare ext4 disk from make-disk-image: the WHOLE closure on
+                # /dev/vda, mounted as the root by guest.nix's ext4 branch.
+                cp ${disk}/root.img $out/root.img
+
+                printf '%s\n' \
+                  'init=${guestExt4.config.system.build.toplevel}/init console=ttyS0 8250.nr_uarts=1 panic=1 nomodeset loglevel=4' \
+                  > $out/cmdline
+
+                for f in Image initramfs.gz root.img cmdline; do
+                  if [ ! -s $out/$f ]; then
+                    echo "vz-image-ext4: $f is empty or missing" >&2
+                    exit 1
+                  fi
+                done
+
+                # A bare ext4 image must actually carry the ext4 magic, not
+                # just be non-empty — a truncated disk is the silent failure
+                # shape that costs the most to diagnose at boot.
+                magic=$(dd if=$out/root.img bs=1 skip=1080 count=2 2>/dev/null)
+                if [ "$magic" != "$(printf '\x53\xef')" ]; then
+                  echo "vz-image-ext4: root.img has no ext4 superblock magic" >&2
+                  exit 1
+                fi
+
+                ( cd $out && sha256sum Image initramfs.gz root.img cmdline \
+                    > SHA256SUMS )
+              '';
+
           default = self.packages.${system}.boot-bundle;
         }
       );

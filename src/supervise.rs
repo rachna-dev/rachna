@@ -2160,4 +2160,63 @@ mod tests {
         drop(second);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_api_actually_serves_on_the_socket() {
+        // Drives serve_api end to end. The `-> Ok(())` mutant returns
+        // immediately without binding, so the socket never appears and the
+        // is_finished assertion below fails — verified: applying that
+        // mutation makes this test FAIL.
+        use crate::protocol::Kind;
+        use crate::transport::{Connection, Side};
+
+        let dir = scratch("api-serve");
+        let socket = dir.join("api.sock");
+        let no_fd: std::sync::Arc<dyn Fn() -> Option<std::os::unix::io::OwnedFd> + Send + Sync> =
+            std::sync::Arc::new(|| None);
+        let shell_fd = no_fd.clone();
+        let handle = std::thread::spawn({
+            let socket = socket.clone();
+            move || serve_api(&socket, no_fd, shell_fd)
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(
+                !handle.is_finished(),
+                "serve_api returned without ever binding the socket"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "socket never appeared"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let stream = std::os::unix::net::UnixStream::connect(&socket).expect("connect");
+        let mut conn = Connection::new(stream, Side::Host);
+        conn.send(Kind::Exec, b"true").expect("send exec");
+        let stderr = conn.receive().expect("a Stderr frame first");
+        assert!(
+            matches!(stderr.kind, Kind::Stderr),
+            "expected Stderr, got {:?}",
+            stderr.kind
+        );
+        let exited = conn.receive().expect("an Exited frame");
+        assert!(
+            matches!(exited.kind, Kind::Exited),
+            "expected Exited, got {:?}",
+            exited.kind
+        );
+        assert_eq!(
+            exited.body.for_diagnostics_only().as_slice(),
+            &125i32.to_be_bytes(),
+            "no agent fd must yield exit code 125"
+        );
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+        // serve_api's accept loop never returns by design, so the thread is
+        // left running and dies with the test process.
+    }
 }
