@@ -528,9 +528,21 @@ mod commands {
             let stderr = std::io::stderr();
             let mut out = stdout.lock();
             let mut err = stderr.lock();
+            // Stderr is BUFFERED until the attempt is known final: the
+            // supervisor's "not connected" note arrives as a stderr frame
+            // immediately before the 125 the loop retries, and printing it
+            // eagerly made a successful retry look like a failure (measured
+            // on the real guest: note printed, then the exec succeeded).
+            // Pending stderr flushes before any stdout so real streams keep
+            // their ordering, and at the end unless the attempt is retried.
+            let mut pending: Vec<u8> = Vec::new();
             let mut not_connected = false;
             let result = rachna::remote::exec(&mut conn, command, &mut |kind, bytes| match kind {
                 rachna::protocol::Kind::Stdout => {
+                    if !pending.is_empty() {
+                        let _ = err.write_all(&pending);
+                        pending.clear();
+                    }
                     let _ = out.write_all(bytes);
                     let _ = out.flush();
                 }
@@ -538,14 +550,18 @@ mod commands {
                     if bytes.windows(13).any(|w| w == b"not connected") {
                         not_connected = true;
                     }
-                    let _ = err.write_all(bytes);
-                    let _ = err.flush();
+                    pending.extend_from_slice(bytes);
                 }
                 _ => {}
             });
             if not_connected && matches!(result, Ok(125)) && std::time::Instant::now() < deadline {
+                // Retried: the buffered note is dropped, not printed.
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 continue;
+            }
+            if !pending.is_empty() {
+                let _ = err.write_all(&pending);
+                let _ = err.flush();
             }
             return match result {
                 Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(FAILED)),
@@ -611,10 +627,18 @@ mod commands {
             let stderr = std::io::stderr();
             let mut out = stdout.lock();
             let mut err = stderr.lock();
+            // Same buffered-stderr rule as `exec_line`: the retry note must
+            // not print when the retry succeeds, but must print on a final
+            // failure. Flushed before any stdout to keep stream ordering.
+            let mut pending: Vec<u8> = Vec::new();
             let mut not_connected = false;
             let result =
                 rachna::remote::shell(&mut conn, std::io::stdin(), &mut |kind, bytes| match kind {
                     rachna::protocol::Kind::Stdout => {
+                        if !pending.is_empty() {
+                            let _ = err.write_all(&pending);
+                            pending.clear();
+                        }
                         let _ = out.write_all(bytes);
                         let _ = out.flush();
                     }
@@ -622,14 +646,17 @@ mod commands {
                         if bytes.windows(13).any(|w| w == b"not connected") {
                             not_connected = true;
                         }
-                        let _ = err.write_all(bytes);
-                        let _ = err.flush();
+                        pending.extend_from_slice(bytes);
                     }
                     _ => {}
                 });
             if not_connected && matches!(result, Ok(125)) && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 continue;
+            }
+            if !pending.is_empty() {
+                let _ = err.write_all(&pending);
+                let _ = err.flush();
             }
             drop(raw); // restore the terminal before anything else prints
             return match result {

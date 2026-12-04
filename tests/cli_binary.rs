@@ -856,3 +856,140 @@ fn the_binary_carries_the_virtualization_entitlement() {
         "this binary would crash on first VM use. Run ci/sign-macos.sh.\n{combined}"
     );
 }
+
+/// `exec` in the first moments of a `start` gets 125 + "not connected" from
+/// the supervisor and retries within the window. That retry note must NOT
+/// leak to the user's stderr when a retry succeeds (measured on the real
+/// guest: the note printed, then the exec succeeded — the note looked like
+/// a failure), and it MUST appear when every attempt fails, so the buffered
+/// stderr is provably flushed on the final answer.
+#[test]
+fn exec_retries_not_connected_silently_but_reports_it_when_it_never_connects() {
+    use rachna::layout::{ProjectId, ProjectPaths};
+    use rachna::protocol::{Exited, Kind};
+    use rachna::transport::{Connection, Side};
+    use std::os::unix::net::UnixListener;
+
+    // Short base: the api socket path must fit in SUN_LEN (~104 chars on
+    // macOS), and `std::env::temp_dir()` on macOS is already ~50.
+    let dir = std::path::PathBuf::from(format!("/tmp/rx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let binary = env!("CARGO_BIN_EXE_rachna");
+    let refuse: &[u8] =
+        b"rachna: the guest agent is not connected - the image may not ship rachna-agent yet\n";
+
+    // The binary derives the project dir from cwd + HOME exactly like
+    // `main.rs`'s `project_slug`: `<name>-<fnv1a(canonical path)>`. Replicated
+    // here so the test can pre-create the state file and api socket.
+    let paths_for = |proj: &std::path::Path| -> ProjectPaths {
+        let canonical = proj.canonicalize().expect("canonical");
+        let name = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project".to_owned());
+        let safe: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let mut hash: u32 = 0x811c_9dc5;
+        for byte in canonical.to_string_lossy().as_bytes() {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        ProjectPaths::new(
+            &home.join(".rachna"),
+            &ProjectId::new(format!("{safe}-{hash:x}")).expect("id"),
+        )
+    };
+    let fake_running = |paths: &ProjectPaths| {
+        std::fs::create_dir_all(paths.runtime_dir()).expect("runtime dir");
+        // Our own pid: alive, so `already_running` sees a running environment.
+        std::fs::write(
+            rachna::supervise::state_file(paths),
+            format!("rachna-supervisor {}\n", std::process::id()),
+        )
+        .expect("state file");
+        UnixListener::bind(paths.api_socket()).expect("bind api socket")
+    };
+    let run_exec = |proj: &std::path::Path| -> (String, String, i32) {
+        let output = Command::new(binary)
+            .args(["exec", "true"])
+            .current_dir(proj)
+            .env("HOME", &home)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("the binary runs");
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            output.status.code().unwrap_or(-1),
+        )
+    };
+    // One framed answer per accepted connection: read the Exec frame, then
+    // send the scripted Stderr/Exited (or Stdout/Exited) frames.
+    let answer = |listener: &UnixListener, script: &[u8]| {
+        let (stream, _) = listener.accept().expect("accept");
+        let mut conn = Connection::new(stream, Side::Agent);
+        let _ = conn.receive().expect("the Exec frame");
+        if script == b"refuse" {
+            conn.send(Kind::Stderr, refuse).expect("send");
+            conn.send(Kind::Exited, &Exited { code: 125 }.encode())
+                .expect("send");
+        } else {
+            conn.send(Kind::Stdout, b"ok\n").expect("send");
+            conn.send(Kind::Exited, &Exited { code: 0 }.encode())
+                .expect("send");
+        }
+    };
+
+    // Scenario A: first attempt refused, retry succeeds. The note must not
+    // leak; the command's output must come through with rc 0.
+    let proj_a = dir.join("proj-a");
+    std::fs::create_dir_all(&proj_a).expect("proj");
+    let listener_a = fake_running(&paths_for(&proj_a));
+    let server_a = std::thread::spawn(move || {
+        answer(&listener_a, b"refuse");
+        answer(&listener_a, b"ok");
+    });
+    let (stdout, stderr, code) = run_exec(&proj_a);
+    server_a.join().expect("server");
+    assert_eq!(code, 0, "the retry must succeed, got {code}: {stderr}");
+    assert!(
+        stdout.contains("ok\n"),
+        "stdout must carry the command's output: {stdout:?}"
+    );
+    assert!(
+        !stderr.contains("not connected"),
+        "a succeeded retry must not print the not-connected note: {stderr}"
+    );
+
+    // Scenario B: every attempt refused. After the window the exec reports
+    // the failure WITH the note — the buffered stderr is flushed on the
+    // final answer, not swallowed.
+    let proj_b = dir.join("proj-b");
+    std::fs::create_dir_all(&proj_b).expect("proj");
+    let listener_b = fake_running(&paths_for(&proj_b));
+    let server_b = std::thread::spawn(move || loop {
+        answer(&listener_b, b"refuse");
+    });
+    let (_, stderr, code) = run_exec(&proj_b);
+    assert_eq!(
+        code, 125,
+        "a permanently unconnected agent must surface 125, got {code}"
+    );
+    assert!(
+        stderr.contains("not connected"),
+        "the final failure must still say why: {stderr}"
+    );
+    drop(server_b);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
