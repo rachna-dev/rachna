@@ -343,9 +343,14 @@
                     cp -a ${guestExt4.config.system.build.toplevel}/. "$staging"/
                     # systemd's switch_root execs /sbin/init when NEW_INIT is
                     # empty (verified in the systemd 261 binary: "Failed to
-                    # execute /sbin/init"), and the NixOS toplevel ships /init
-                    # but no /sbin — measured: "Switch Root" failed at every
-                    # boot until this link existed.
+                    # execute /sbin/init"). The toplevel ships /sbin as a
+                    # symlink into the store whose target has no init, and
+                    # mkdir on that symlink hits the read-only store —
+                    # measured build failure — so replace the link with a
+                    # real dir holding init -> /init.
+                    if [ -L "$staging/sbin" ]; then
+                      rm "$staging/sbin"
+                    fi
                     mkdir -p "$staging/sbin"
                     ln -s /init "$staging/sbin/init"
                     # Size: apparent bytes of the tree + 30% slack + a 512 MiB
