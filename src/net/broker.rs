@@ -390,6 +390,26 @@ mod tests {
         }
     }
 
+    use super::super::Proto;
+
+    fn tcp_frame(src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16) -> Vec<u8> {
+        let total = 20 + 20;
+        let mut f = vec![0u8; 14 + total];
+        f[12] = 0x08;
+        f[13] = 0x00;
+        f[14] = 0x45;
+        f[16..18].copy_from_slice(&len16(total).to_be_bytes());
+        f[23] = 6;
+        f[26..30].copy_from_slice(&src.octets());
+        f[30..34].copy_from_slice(&dst.octets());
+        let t = 14 + 20;
+        f[t..t + 2].copy_from_slice(&sport.to_be_bytes());
+        f[t + 2..t + 4].copy_from_slice(&dport.to_be_bytes());
+        f[t + 12] = 5 << 4;
+        f[t + 13] = 0x02;
+        f
+    }
+
     fn udp_frame(src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
         let udp_len = len16(8 + payload.len());
         let total = (20 + udp_len) as usize;
@@ -522,5 +542,86 @@ mod tests {
             payload.windows(3).any(|w| w == [53, 1, 2]),
             "OFFER message type"
         );
+    }
+    #[test]
+    fn step_inbound_translates_a_reply_back_to_the_guest() {
+        // Kills `step_inbound -> None` / `Some(vec![])` / `Some(vec![…])`:
+        // a reply from the external server must be rewritten to the guest's
+        // address and original port.
+        let wan = Ipv4Addr::new(203, 0, 113, 7);
+        let mut nat = Nat::new(wan);
+        let server = Ipv4Addr::new(93, 184, 216, 34);
+        let ext = nat.external_port(GUEST_V4.into(), 12345, Proto::Tcp, server.into(), 443);
+        let reply = tcp_frame(server, wan, 443, ext);
+        let out = step_inbound(&mut nat, &reply).expect("a translated reply");
+        let Frame::Ipv4(ip) = parse_frame(&out) else {
+            panic!("not ipv4")
+        };
+        assert_eq!(ip.dst, GUEST_V4, "rewritten to the guest address");
+        let L4::Tcp { dst_port, .. } = ip.l4 else {
+            panic!("not tcp")
+        };
+        assert_eq!(dst_port, 12345, "the guest's original source port");
+    }
+
+    #[test]
+    fn step_inbound_ignores_frames_for_unknown_flows() {
+        let mut nat = Nat::new(Ipv4Addr::new(203, 0, 113, 7));
+        let f = tcp_frame(
+            Ipv4Addr::new(93, 184, 216, 34),
+            Ipv4Addr::new(203, 0, 113, 7),
+            443,
+            9999,
+        );
+        assert!(step_inbound(&mut nat, &f).is_none());
+    }
+
+    #[test]
+    fn dhcp_reply_carries_every_bootp_field_in_place() {
+        // Kills the offset-arithmetic mutants in dhcp_reply: xid, yiaddr,
+        // siaddr, chaddr, the magic cookie and the exact option sequence
+        // must each be where the protocol says.
+        let mut bootp = vec![0u8; 240];
+        bootp[0] = 1;
+        bootp[4..8].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]); // xid
+        bootp[28..44].copy_from_slice(&[
+            0x5a, 0x55, 0x5a, 0x00, 0x00, 0x02, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+        ]);
+        bootp[236..240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);
+        bootp.extend_from_slice(&[53, 1, 1, 255]);
+        let f = udp_frame(GUEST_V4, Ipv4Addr::BROADCAST, 68, 67, &bootp);
+        let reply = dhcp_reply(&f).expect("discover gets a reply");
+        let Frame::Ipv4(ip) = parse_frame(&reply) else {
+            panic!()
+        };
+        let L4::Udp { payload, .. } = ip.l4 else {
+            panic!()
+        };
+        assert_eq!(&payload[4..8], &[0xde, 0xad, 0xbe, 0xef], "xid echoed");
+        assert_eq!(&payload[16..20], &GUEST_V4.octets(), "yiaddr");
+        assert_eq!(&payload[20..24], &GATEWAY_V4.octets(), "siaddr");
+        assert_eq!(&payload[28..44], &bootp[28..44], "chaddr echoed");
+        assert_eq!(
+            &payload[236..240],
+            &[0x63, 0x82, 0x53, 0x63],
+            "magic cookie"
+        );
+        // Exact option sequence: 53(msg), 54(server), 51(lease), 1(mask), 3(router), 6(dns), 255(end).
+        let mut codes = Vec::new();
+        let mut o = 240;
+        while payload[o] != 255 {
+            codes.push(payload[o]);
+            o += 2 + payload[o + 1] as usize;
+        }
+        codes.push(255);
+        assert_eq!(codes, [53, 54, 51, 1, 3, 6, 255], "option order and count");
+    }
+
+    #[test]
+    fn dns_response_refuses_a_truncated_header() {
+        // Kills `<` -> `==` on `payload.len() < 12`: an 11-byte DNS payload
+        // is not a header and must yield None, not a parse attempt.
+        let q = udp_frame(GUEST_V4, GATEWAY_V4, 5353, 53, &[0u8; 11]);
+        assert!(dns_response(&q, &[Ipv4Addr::new(93, 184, 216, 34)]).is_none());
     }
 }

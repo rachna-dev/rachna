@@ -2214,9 +2214,75 @@ mod tests {
             &125i32.to_be_bytes(),
             "no agent fd must yield exit code 125"
         );
+
+        // Ping -> Pong on the same connection (kills the deleted Ping arm).
+        conn.send(Kind::Ping, &[]).expect("send ping");
+        let pong = conn.receive().expect("a Pong");
+        assert!(matches!(pong.kind, Kind::Pong), "got {:?}", pong.kind);
+        drop(conn);
+
+        // A Shell request with no shell fd: Stderr + Exited(125), then the
+        // server hangs up (kills the deleted Shell arm).
+        let stream = std::os::unix::net::UnixStream::connect(&socket).expect("reconnect");
+        let mut conn = Connection::new(stream, Side::Host);
+        conn.send(Kind::Shell, &[]).expect("send shell");
+        let msg = conn.receive().expect("a Stderr frame");
+        assert!(matches!(msg.kind, Kind::Stderr), "got {:?}", msg.kind);
+        let msg = conn.receive().expect("an Exited frame");
+        assert!(matches!(msg.kind, Kind::Exited), "got {:?}", msg.kind);
+        assert_eq!(
+            msg.body.for_diagnostics_only().as_slice(),
+            &125i32.to_be_bytes()
+        );
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
         // serve_api's accept loop never returns by design, so the thread is
         // left running and dies with the test process.
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relay_shell_pumps_stdin_to_the_guest_and_output_back() {
+        // Kills `relay_shell -> ()` and the deleted Stdin arm: a Stdin frame
+        // must reach the guest fd, guest output must come back as Stdout,
+        // and the guest closing must produce Exited(0).
+        use crate::protocol::Kind;
+        use crate::transport::{Connection, Side};
+        use std::io::Read as _;
+        use std::io::Write as _;
+
+        let (cli_end, host_end) = std::os::unix::net::UnixStream::pair().expect("cli pair");
+        let (guest_end, shell_end) = std::os::unix::net::UnixStream::pair().expect("guest pair");
+        let mut conn = Connection::new(cli_end, Side::Agent);
+        let handle = std::thread::spawn(move || {
+            relay_shell(&mut conn, std::os::unix::io::OwnedFd::from(shell_end))
+        });
+
+        let mut host = Connection::new(host_end, Side::Host);
+        let mut guest = guest_end;
+
+        host.send(Kind::Stdin, b"echo hi\n").expect("send stdin");
+        let mut buf = [0u8; 64];
+        let n = guest.read(&mut buf).expect("guest reads stdin");
+        assert_eq!(
+            &buf[..n],
+            b"echo hi\n",
+            "the guest receives the CLI's stdin"
+        );
+
+        guest.write_all(b"hi\n").expect("guest writes");
+        let msg = host.receive().expect("a Stdout frame");
+        assert!(matches!(msg.kind, Kind::Stdout), "got {:?}", msg.kind);
+        assert_eq!(msg.body.for_diagnostics_only().as_slice(), b"hi\n");
+
+        drop(guest); // the guest shell exits
+        let msg = host.receive().expect("an Exited frame on guest close");
+        assert!(matches!(msg.kind, Kind::Exited), "got {:?}", msg.kind);
+        assert_eq!(
+            msg.body.for_diagnostics_only().as_slice(),
+            &0i32.to_be_bytes()
+        );
+        drop(host);
+        let _ = handle.join();
     }
 }

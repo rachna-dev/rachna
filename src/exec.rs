@@ -1073,4 +1073,16 @@ mod tests {
             "{found:?}"
         );
     }
+    #[test]
+    fn a_blank_tool_name_is_an_error() {
+        // Kills the `!name.trim().is_empty()` guard replaced with `true`:
+        // a whitespace-only name must be rejected, not exposed.
+        let json = with(r#""tools": { "expose": [ { "kind": "lsp", "name": "   " } ] }"#);
+        let errs = errors(&json);
+        assert!(!errs.is_empty(), "a blank tool name must not parse");
+        let ok = spec(&with(
+            r#""tools": { "expose": [ { "kind": "lsp", "name": "rust-analyzer" } ] }"#,
+        ));
+        assert_eq!(ok.exposed_tools.len(), 1);
+    }
 }

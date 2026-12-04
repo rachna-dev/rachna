@@ -1073,4 +1073,99 @@ mod tests {
         // 172.32.x is public (outside 172.16/12).
         assert!(is_public("172.32.0.1".parse().unwrap()));
     }
+    #[test]
+    fn ipv6_frames_are_decided_not_dropped_by_default() {
+        // Kills `delete match arm Frame::Ipv6` in decide_ip: an IPv6 UDP
+        // frame to the DHCP port is answered structurally, with no grant —
+        // under the mutant the arm falls to `_` and drops everything.
+        let p = policy(Tier::None, vec![]);
+        let names = NameTable::default();
+        let mut f = vec![0u8; 14 + 40 + 8];
+        f[12] = 0x86;
+        f[13] = 0xdd;
+        f[14] = 0x60; // version 6
+        f[20] = 17; // next header UDP (p[6])
+        f[18..20].copy_from_slice(&8u16.to_be_bytes()); // payload len (p[4..6])
+        let u = 14 + 40;
+        f[u + 2..u + 4].copy_from_slice(&67u16.to_be_bytes()); // DHCP
+        let frame = parse_frame(&f);
+        assert!(matches!(frame, Frame::Ipv6(_)), "{frame:?}");
+        assert!(
+            matches!(decide_ip(&p, &names, &frame), Verdict::AnswerDhcp),
+            "IPv6 DHCP must be answered: {:?}",
+            decide_ip(&p, &names, &frame)
+        );
+    }
+
+    #[test]
+    fn icmp_is_relayed_only_to_the_gateway() {
+        // Kills `==` -> `!=` on the ICMP gateway check.
+        let p = policy(Tier::None, vec![]);
+        let names = NameTable::default();
+        let mut to_gw = vec![0u8; 14 + 20 + 8];
+        to_gw[12] = 0x08;
+        to_gw[13] = 0x00;
+        to_gw[14] = 0x45;
+        to_gw[16..18].copy_from_slice(&len16(28).to_be_bytes()); // total len
+        to_gw[23] = 1; // ICMP
+        to_gw[30..34].copy_from_slice(&GATEWAY_V4.octets());
+        let mut to_pub = to_gw.clone();
+        to_pub[30..34].copy_from_slice(&Ipv4Addr::new(1, 2, 3, 4).octets());
+        let gw = parse_frame(&to_gw);
+        let pubf = parse_frame(&to_pub);
+        assert!(
+            matches!(decide_ip(&p, &names, &gw), Verdict::Relay { .. }),
+            "{:?}",
+            decide_ip(&p, &names, &gw)
+        );
+        assert!(
+            matches!(decide_ip(&p, &names, &pubf), Verdict::Drop { .. }),
+            "{:?}",
+            decide_ip(&p, &names, &pubf)
+        );
+    }
+
+    #[test]
+    fn short_vlan_frames_are_unknown_not_a_panic() {
+        // Kills `<` -> `==` on the VLAN length check: a 15-byte VLAN frame
+        // must return Unknown; under the mutant the guard passes and the
+        // slice indexes panic.
+        let mut f = vec![0u8; 15];
+        f[12] = 0x81;
+        f[13] = 0x00;
+        assert!(matches!(parse_frame(&f), Frame::Unknown));
+    }
+
+    #[test]
+    fn is_public_splits_the_172_range_at_16_and_31() {
+        // Kills `&&` -> `||` in the 172/12 check: 172.32.x is PUBLIC.
+        assert!(is_public(IpAddr::V4(Ipv4Addr::new(172, 32, 0, 1))));
+        assert!(is_public(IpAddr::V4(Ipv4Addr::new(172, 15, 0, 1))));
+        assert!(!is_public(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
+        assert!(!is_public(IpAddr::V4(Ipv4Addr::new(172, 31, 255, 255))));
+        assert!(is_public(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    }
+
+    #[test]
+    fn verdicts_carry_their_decision_or_none() {
+        // Kills `Verdict::decision -> None`.
+        let d = deny(DenyReason::NoMatchingGrant {
+            category: crate::decision::Category::Network,
+        });
+        assert!(Verdict::Drop {
+            decision: d.clone()
+        }
+        .decision()
+        .is_some());
+        assert!(Verdict::AnswerDhcp.decision().is_none());
+        assert!(Verdict::AnswerArp.decision().is_none());
+        assert!(Verdict::AnswerDns { name: "x".into() }.decision().is_none());
+    }
+
+    #[test]
+    fn proto_displays_as_tcp_or_udp() {
+        // Kills the Proto Display arm mutants.
+        assert_eq!(format!("{}", Proto::Tcp), "tcp");
+        assert_eq!(format!("{}", Proto::Udp), "udp");
+    }
 }

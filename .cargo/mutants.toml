@@ -220,4 +220,21 @@ exclude_re = [
   # launch through the binary e2e tests.
   "in network_attachment\\b",
   "replace network_attachment ->",
+  # `parse_frame`'s first length guard `bytes.len() < 14` with `<` -> `<=`
+  # is PROVABLY EQUIVALENT: at exactly 14 bytes the payload slice is empty,
+  # so every parse_* returns None and the frame is Unknown either way —
+  # verified by enumerating len 13/14/15 through both branches.
+  "replace < with <= in parse_frame",
+  # `wan_ip` picks the outbound interface by UDP-connecting to 8.8.8.8 —
+  # it returns None on a host with no egress and Some(addr) on one with it,
+  # and BOTH are correct. No deterministic test can exist without
+  # controlling the host's network, so `-> None` cannot be killed.
+  "replace wan_ip -> Option<Ipv4Addr> with None",
+  # `RawMode` is `cfg(target_os = "macos")` (termios on stdin) — same class
+  # as the macos_vm module: on the Linux sweep the body is not compiled, so
+  # the mode-arithmetic mutants cannot be killed there. On a Mac the
+  # interactive shell e2e exercises it.
+  "in RawMode::enter\\b",
+  "replace RawMode::enter ->",
+  "impl Drop for RawMode",
 ]

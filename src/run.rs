@@ -2018,6 +2018,62 @@ mod tests {
             "expected BuildWait, got {error:?}"
         );
         assert!(error.to_string().contains("still"), "{error}");
+    }
+
+    #[test]
+    fn the_build_wait_budget_is_thirty_minutes() {
+        // Kills `*` -> `+`/`/` in `30 * 60`.
+        assert_eq!(BUILD_WAIT, std::time::Duration::from_secs(1800));
+    }
+
+    #[test]
+    fn a_build_that_lands_while_we_wait_is_returned() {
+        // Kills `==` -> `!=` on `provenance == Provenance::Project` in the
+        // lock-wait path: when the other process's image lands and IS the
+        // project image, the waiter must return it, not BuildWait.
+        let context = context("lock-lands");
+        std::fs::create_dir_all(&context.project_dir).expect("project dir");
+        let base = crate::layout::guest_dir(
+            &context.rachna_root,
+            crate::layout::GUEST_VERSION,
+            crate::boot::host_arch(),
+        );
+        std::fs::create_dir_all(&base).expect("base dir");
+        for name in ["Image", "initramfs.gz", "root.img"] {
+            std::fs::write(base.join(name), name.as_bytes()).expect(name);
+        }
+        let exec = crate::exec::ExecSpec {
+            packages: vec!["ripgrep".to_owned()],
+            ..crate::exec::ExecSpec::default()
+        };
+        let dir = crate::layout::project_guest_dir(
+            &context.rachna_root,
+            crate::layout::GUEST_VERSION,
+            crate::boot::host_arch(),
+            &exec.closure_key(),
+        );
+        // The other process's lock, and its image lands 100 ms in.
+        std::fs::write(format!("{}.lock", dir.display()), b"pid 1").expect("lock");
+        let land = dir.clone();
+        let lander = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::fs::create_dir_all(&land).expect("land dir");
+            for name in ["Image", "initramfs.gz", "root.img"] {
+                std::fs::write(land.join(name), b"x").expect(name);
+            }
+        });
+        let policy = policy(Tier::None, Vec::new());
+        let image =
+            ensure_image_with_wait(&context, &policy, &exec, std::time::Duration::from_secs(10))
+                .expect("the landed project image is returned, not an error");
+        lander.join().expect("lander");
+        assert!(
+            image.root.starts_with(&dir),
+            "expected the project image under {}, got {}",
+            dir.display(),
+            image.root.display()
+        );
+        let _ = std::fs::remove_dir_all(context.rachna_root.parent().expect("parent"));
         let _ = std::fs::remove_dir_all(context.rachna_root.parent().expect("parent"));
     }
 

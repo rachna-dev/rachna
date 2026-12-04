@@ -756,4 +756,20 @@ mod tests {
         assert!(!text.contains("Library"), "{text}");
         assert!(!text.contains(".local"), "{text}");
     }
+    #[test]
+    fn the_ready_markers_are_named_files_under_run() {
+        // Kills `-> Default::default()` on the path getters: an empty path
+        // would make `start`'s wait and `status`'s read look at the wrong
+        // place entirely.
+        let root = std::env::temp_dir().join(format!("rachna-layout-{}", std::process::id()));
+        let project = ProjectId::new("paths-01").expect("id");
+        let paths = ProjectPaths::new(&root, &project);
+        assert_eq!(paths.agent_ready(), paths.runtime_dir().join("agent.ready"));
+        assert_eq!(paths.shell_ready(), paths.runtime_dir().join("shell.ready"));
+        assert_eq!(
+            paths.config_changed(),
+            paths.runtime_dir().join("config.changed")
+        );
+        assert_eq!(paths.console_log(), paths.runtime_dir().join("console.log"));
+    }
 }
