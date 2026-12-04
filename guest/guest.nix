@@ -295,6 +295,9 @@ in
     serviceConfig = {
       Type = "simple";
       ExecStart = "${rachna-agent}/bin/rachna-guest-agent";
+      # NixOS keeps the system profile off the default PATH; the agent
+      # spawns `sh -c` by name.
+      Environment = [ "PATH=${config.system.path}/bin" ];
       Restart = "always";
       RestartSec = 1;
     };

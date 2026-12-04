@@ -346,9 +346,13 @@
                     # Root" fails because /sbin/init and /etc are absent.
                     cp -a ${guestExt4.config.system.build.toplevel}/. "$staging"/
                     # cp -a preserves the store's 555 mode on the staging
-                    # ROOT itself, and the next mkdir then fails with
-                    # EACCES — measured build failure. Make it writable.
-                    chmod u+w "$staging"
+                    # tree, and the next mkdir then fails with EACCES —
+                    # measured build failure. Make it writable.
+                    chmod -R u+w "$staging"
+                    # NixOS has no /bin/sh; the agent execs "sh -c" and the
+                    # login shell via /bin/sh (measured: exec returns
+                    # ENOENT without this). Point it at the system path.
+                    ln -s ${guestExt4.config.system.path}/bin/sh "$staging/bin/sh"
                     # systemd's switch_root execs /sbin/init when NEW_INIT is
                     # empty (verified in the systemd 261 binary: "Failed to
                     # execute /sbin/init"). The toplevel ships /sbin as a
