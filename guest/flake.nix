@@ -335,6 +335,12 @@
                       mkdir -p "$staging$(dirname "$p")"
                       cp -r --no-preserve=mode,ownership "$p" "$staging$p"
                     done < ${pkgs.writeClosure [ guestExt4.config.system.build.toplevel ]}
+                    # AND the toplevel's contents AT THE ROOT: /init, /bin,
+                    # /etc are symlinks into /nix/store, which is now staged.
+                    # Without this the image root holds only /nix — measured:
+                    # the initrd mounts it, finds the closure, then "Switch
+                    # Root" fails because /sbin/init and /etc are absent.
+                    cp -a ${guestExt4.config.system.build.toplevel}/. "$staging"/
                     # Size: apparent bytes of the tree + 30% slack + a 512 MiB
                     # floor, in 4 KiB blocks.
                     bytes=$(du -sb --apparent-size "$staging" | cut -f1)
