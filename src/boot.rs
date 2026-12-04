@@ -34,6 +34,12 @@ pub struct Image {
     pub initramfs: PathBuf,
     /// The root filesystem.
     pub root: PathBuf,
+    /// The `init=` kernel parameter from the image's `cmdline` file, when
+    /// it has one. The real NixOS guest needs it — its initrd's "Find NixOS
+    /// closure" step reads `init=` off /proc/cmdline and fails without it
+    /// (measured: emergency mode on an otherwise healthy ext4 boot). The
+    /// stand-in's busybox init is the kernel default and needs nothing.
+    pub init: Option<String>,
 }
 
 /// Why a guest could not be prepared.
@@ -89,6 +95,16 @@ pub const fn host_arch() -> &'static str {
     } else {
         "x86_64"
     }
+}
+
+/// The `init=` token from an image's `cmdline` file, if it has one. Only
+/// `init=` is taken: the host owns the rest of the command line
+/// (`console=hvc0` must win — on VZ the `ttyS0` variant produces no output),
+/// and the kernel would otherwise see two `console=` values.
+fn init_param(cmdline: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(cmdline).ok()?;
+    text.split_whitespace()
+        .find_map(|word| word.strip_prefix("init=").map(str::to_owned))
 }
 
 impl Image {
@@ -197,6 +213,7 @@ impl Image {
             kernel: dir.join("Image"),
             initramfs: dir.join("initramfs.gz"),
             root: dir.join("root.img"),
+            init: init_param(&dir.join("cmdline")),
         };
         for required in [&image.kernel, &image.initramfs, &image.root] {
             if !required.is_file() {
@@ -308,10 +325,15 @@ pub fn launch_for(
         // `mount_parameters` for why that is the only channel available
         // before the guest has mounted anything.
         cmdline: format!(
-            "console=hvc0 root=/dev/vda rw{}{}{}",
+            "console=hvc0 root=/dev/vda rw{}{}{}{}",
             mount_parameters(&shares),
             substituter_parameters(policy),
-            forward_parameters(policy)
+            forward_parameters(policy),
+            image
+                .init
+                .as_ref()
+                .map(|init| format!(" init={init}"))
+                .unwrap_or_default()
         ),
         memory_mib: policy.resources.memory_mib,
         cpus: policy.resources.cpus,
@@ -691,6 +713,18 @@ pub fn provision_root(image: &Image, paths: &ProjectPaths) -> Result<PathBuf, st
             ),
         )
     })?;
+    // The copy must be WRITABLE even when the source is not: published
+    // guest tarballs store root.img as 444 (nix store files are read-only)
+    // and fs::copy preserves that, and VZ refuses a read-only file attached
+    // as a writable disk — measured: "the storage device attachment is
+    // invalid" at every boot of an install.sh-installed image.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&target)?.permissions();
+        perms.set_mode(perms.mode() | 0o200);
+        std::fs::set_permissions(&target, perms)?;
+    }
     std::fs::write(&stamp, &from)?;
     Ok(target)
 }
@@ -2246,6 +2280,87 @@ mod tests {
             shares.len(),
             1,
             "only the workspace: the symlinked project dir must dedup, got {shares:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_source_root_is_copied_owner_writable() {
+        // Published guest tarballs store root.img as 444 (nix store files
+        // are read-only) and fs::copy preserves that; VZ then refuses the
+        // attachment as a writable disk — measured: "the storage device
+        // attachment is invalid" on every boot. The copy must be writable.
+        use std::os::unix::fs::PermissionsExt;
+        let root_dir = scratch("provision-ro");
+        let dir = crate::layout::guest_dir(&root_dir, crate::layout::GUEST_VERSION, host_arch());
+        std::fs::create_dir_all(&dir).expect("dirs");
+        for name in ["Image", "initramfs.gz", "root.img"] {
+            std::fs::write(dir.join(name), b"x").expect("file");
+        }
+        std::fs::set_permissions(dir.join("root.img"), std::fs::Permissions::from_mode(0o444))
+            .expect("chmod source");
+        let image = Image::find(&root_dir).expect("found");
+        let project = crate::layout::ProjectId::new("ro-0001").expect("id");
+        let paths = ProjectPaths::new(&root_dir, &project);
+
+        let target = provision_root(&image, &paths).expect("copied");
+        let mode = std::fs::metadata(&target)
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert!(
+            mode & 0o200 != 0,
+            "the copy must be owner-writable, got {mode:o}"
+        );
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+    #[test]
+    fn the_image_cmdline_contributes_only_its_init_param() {
+        // `console=` from the image must NOT ride along: on VZ the host's
+        // `console=hvc0` is the one that produces output. The real NixOS
+        // guest's initrd needs `init=`, measured as emergency mode without.
+        let root = scratch("cmdline-init");
+        std::fs::create_dir_all(&root).expect("dir");
+        std::fs::write(
+            root.join("cmdline"),
+            "init=/nix/store/abc-nixos-system/init console=ttyS0 panic=1\n",
+        )
+        .expect("write");
+        assert_eq!(
+            init_param(&root.join("cmdline")),
+            Some("/nix/store/abc-nixos-system/init".to_owned())
+        );
+        assert_eq!(init_param(&root.join("missing")), None);
+
+        let dir = crate::layout::guest_dir(&root, crate::layout::GUEST_VERSION, host_arch());
+        std::fs::create_dir_all(&dir).expect("dirs");
+        for name in ["Image", "initramfs.gz", "root.img"] {
+            std::fs::write(dir.join(name), b"x").expect("file");
+        }
+        std::fs::copy(root.join("cmdline"), dir.join("cmdline")).expect("cmdline");
+        let image = Image::find(&root).expect("found");
+        let project = crate::layout::ProjectId::new("init-01").expect("id");
+        let paths = ProjectPaths::new(&root, &project);
+        let launch = launch_for(
+            &policy(),
+            &image,
+            &paths,
+            Path::new("/some/project"),
+            Path::new("/Users/x"),
+            PathBuf::from("/tmp/root.img"),
+            PathBuf::from("/tmp/state.img"),
+        );
+        assert!(
+            launch
+                .cmdline
+                .contains("init=/nix/store/abc-nixos-system/init"),
+            "{}",
+            launch.cmdline
+        );
+        assert!(
+            launch.cmdline.contains("console=hvc0") && !launch.cmdline.contains("ttyS0"),
+            "the host console must win: {}",
+            launch.cmdline
         );
         let _ = std::fs::remove_dir_all(&root);
     }

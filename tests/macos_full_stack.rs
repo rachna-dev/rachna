@@ -230,6 +230,7 @@ fn the_guest_can_read_a_file_the_host_just_wrote() {
         kernel: kernel.clone(),
         initramfs: initrd.clone(),
         root: root.clone(),
+        init: None,
     };
     let project = rachna::layout::ProjectId::new("workspace-01").expect("id");
     let paths = rachna::layout::ProjectPaths::new(&dir, &project);
