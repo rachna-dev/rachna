@@ -41,10 +41,39 @@ fn main() -> ExitCode {
         "agent" => run_agent(AGENT_PORT),
         "shell" => run_shell(SHELL_PORT),
         "all" => {
-            // Two listeners, one thread each; a dead listener is a dead
-            // feature, so a panic in one must not take the other down.
-            let agent = std::thread::spawn(|| run_agent(AGENT_PORT));
-            let shell = std::thread::spawn(|| run_shell(SHELL_PORT));
+            // Bind both listeners BEFORE announcing readiness: the console
+            // marker is the host's proof that exec/shell are servable, so it
+            // must not appear while a listener is still unbound. A dead
+            // listener is a dead feature, so a failed bind aborts the agent.
+            let agent_listener = match listen_vsock(AGENT_PORT) {
+                Ok(fd) => fd,
+                Err(error) => {
+                    eprintln!("rachna-guest-agent: cannot listen on vsock {AGENT_PORT}: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            let shell_listener = match listen_vsock(SHELL_PORT) {
+                Ok(fd) => fd,
+                Err(error) => {
+                    eprintln!("rachna-guest-agent: cannot listen on vsock {SHELL_PORT}: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            // The NixOS guest asks for the marker here (RACHNA_ANNOUNCE_READY=1
+            // in its unit): nothing in that guest prints to the console
+            // itself. The stand-in does NOT set it — its init prints
+            // RACHNA-READY after env/package setup, and an earlier marker
+            // from the agent would let `start` exec into a guest whose
+            // environment is not ready yet.
+            if let Some(console) =
+                readiness_console(std::env::var_os("RACHNA_ANNOUNCE_READY").is_some())
+            {
+                announce_ready_to(&console);
+            }
+            eprintln!("rachna-guest-agent: agent listening on vsock {AGENT_PORT}");
+            eprintln!("rachna-guest-agent: shell listening on vsock {SHELL_PORT}");
+            let agent = std::thread::spawn(move || serve_agent(agent_listener));
+            let shell = std::thread::spawn(move || serve_shell(shell_listener));
             // Port forwarding: one vsock listener per granted guest port
             // (RACHNA_FORWARD_PORTS, set by the init from the
             // `rachna.forward=` kernel parameter), each accepted connection
@@ -71,14 +100,17 @@ fn main() -> ExitCode {
 
 /// Serves the framed exec protocol on a vsock port.
 fn run_agent(port: u32) -> ExitCode {
-    let listener = match listen_vsock(port) {
-        Ok(fd) => fd,
+    match listen_vsock(port) {
+        Ok(listener) => serve_agent(listener),
         Err(error) => {
             eprintln!("rachna-guest-agent: cannot listen on vsock {port}: {error}");
-            return ExitCode::from(1);
+            ExitCode::from(1)
         }
-    };
-    eprintln!("rachna-guest-agent: agent listening on vsock {port}");
+    }
+}
+
+/// Accept loop for the framed exec protocol on an already-bound listener.
+fn serve_agent(listener: std::os::unix::io::OwnedFd) -> ExitCode {
     loop {
         match accept(listener.as_raw_fd()) {
             Ok(fd) => {
@@ -154,14 +186,17 @@ fn run_forwarder(port: u16) {
 
 /// Serves an interactive pty shell on a vsock port.
 fn run_shell(port: u32) -> ExitCode {
-    let listener = match listen_vsock(port) {
-        Ok(fd) => fd,
+    match listen_vsock(port) {
+        Ok(listener) => serve_shell(listener),
         Err(error) => {
             eprintln!("rachna-guest-agent: cannot listen on vsock {port}: {error}");
-            return ExitCode::from(1);
+            ExitCode::from(1)
         }
-    };
-    eprintln!("rachna-guest-agent: shell listening on vsock {port}");
+    }
+}
+
+/// Accept loop for the interactive shell on an already-bound listener.
+fn serve_shell(listener: std::os::unix::io::OwnedFd) -> ExitCode {
     loop {
         match accept(listener.as_raw_fd()) {
             Ok(conn_fd) => {
@@ -363,6 +398,25 @@ fn listen_vsock(_port: u32) -> std::io::Result<std::os::unix::io::OwnedFd> {
     ))
 }
 
+/// Where the readiness marker goes when the guest asks the agent to
+/// announce on the console: `/dev/console`, which the host reads through
+/// the VM's console device. `None` when the guest announces readiness
+/// itself — the stand-in init prints the marker after its own setup.
+fn readiness_console(announce: bool) -> Option<std::path::PathBuf> {
+    announce.then(|| std::path::PathBuf::from("/dev/console"))
+}
+
+/// Writes the marker `rachna start` waits for. A failed write is logged,
+/// not fatal here — the supervisor's connect probes are the second path.
+fn announce_ready_to(console: &std::path::Path) {
+    if let Err(error) = std::fs::write(console, "RACHNA-READY\n") {
+        eprintln!(
+            "rachna-guest-agent: cannot write readiness marker to {}: {error}",
+            console.display()
+        );
+    }
+}
+
 /// Accepts one connection, returning the raw fd (caller owns it).
 fn accept(listener: RawFd) -> std::io::Result<RawFd> {
     // SAFETY: listener is a live listening socket owned by the caller.
@@ -381,6 +435,34 @@ mod tests {
     /// The relay moves bytes both ways and ends when one side closes — the
     /// shape of the shell bridge, tested with a socketpair in place of the
     /// vsock socket and the pty master.
+    /// The readiness marker the host's `start` waits for on the console:
+    /// exactly `RACHNA-READY`, written to whatever console path the guest
+    /// gave (a temp file in the test, `/dev/console` in the VM).
+    #[test]
+    fn announce_ready_writes_the_marker_to_the_console() {
+        let dir = std::env::temp_dir();
+        let console = dir.join(format!("rachna-agent-console-{}", std::process::id()));
+        let _ = std::fs::remove_file(&console);
+        announce_ready_to(&console);
+        let written = std::fs::read_to_string(&console).expect("marker written");
+        assert_eq!(written, "RACHNA-READY\n");
+        let _ = std::fs::remove_file(&console);
+    }
+
+    /// The agent announces readiness on the console only when the guest
+    /// asked for it (`RACHNA_ANNOUNCE_READY=1`, set by the NixOS unit). The
+    /// stand-in init prints the marker itself, AFTER its env/package setup
+    /// — an unconditional announce from the agent would fire earlier and
+    /// `start` could exec into a guest whose environment is not ready yet.
+    #[test]
+    fn readiness_console_is_gated_on_the_announce_flag() {
+        assert_eq!(
+            readiness_console(true),
+            Some(std::path::PathBuf::from("/dev/console"))
+        );
+        assert_eq!(readiness_console(false), None);
+    }
+
     #[test]
     fn relay_moves_bytes_both_ways_until_eof() {
         let (a, mut b) = UnixStream::pair().expect("pair");

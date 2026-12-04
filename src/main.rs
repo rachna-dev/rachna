@@ -1886,7 +1886,9 @@ mod commands {
     /// it booted correctly and `start` waited the full 180 s before
     /// reporting a failure — on a guest whose own console showed its
     /// packages working. Readiness cannot depend on whether a bundled demo
-    /// was included.
+    /// was included. The stand-in init prints it after its own setup; the
+    /// real NixOS guest's agent prints it (RACHNA_ANNOUNCE_READY=1 in the
+    /// unit) once both vsock listeners are bound.
     #[cfg(target_os = "macos")]
     const GUEST_READY_MARKER: &str = "RACHNA-READY";
 

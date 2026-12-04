@@ -296,8 +296,14 @@ in
       Type = "simple";
       ExecStart = "${rachna-agent}/bin/rachna-guest-agent";
       # NixOS keeps the system profile off the default PATH; the agent
-      # spawns `sh -c` by name.
-      Environment = [ "PATH=${config.system.path}/bin" ];
+      # spawns `sh -c` by name. RACHNA_ANNOUNCE_READY makes the agent print
+      # the RACHNA-READY console marker once its listeners are bound —
+      # nothing else in this guest writes to the console, and `start`
+      # waits for that marker before reporting success.
+      Environment = [
+        "PATH=${config.system.path}/bin"
+        "RACHNA_ANNOUNCE_READY=1"
+      ];
       Restart = "always";
       RestartSec = 1;
     };

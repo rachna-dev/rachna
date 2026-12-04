@@ -80,12 +80,12 @@ things:
 |---|---|---|
 | default | ~143 MB | A busybox root. Proven on real hardware, and what `rachna start` boots today. Runs a fixed demo rather than a declared service set. |
 | `RACHNA_GUEST=real` | ~637 MB | `guest/guest.nix` built for real, squashfs root — a NixOS system with systemd and `devenv` in the image. For the Linux/Cloud Hypervisor path: VZ on macOS cannot attach a squashfs (measured: `the storage device attachment is invalid`). |
-| `RACHNA_GUEST=real-ext4` | larger | The same NixOS guest as a bare ext4 disk — the only root shape VZ attaches on a Mac. **Booted on real hardware: kernel, initrd, ext4 root, systemd activation all pass.** It does not ship the rachna agent yet, so `rachna exec`/shell report "not connected"; use it to boot and inspect the real NixOS system, not yet for exec. |
+| `RACHNA_GUEST=real-ext4` | larger | The same NixOS guest as a bare ext4 disk — the only root shape VZ attaches on a Mac. **Booted on real Apple Silicon: kernel, initrd, ext4 root, systemd activation, the rachna agent and `rachna exec` all pass** (measured: `Linux rachna 6.18.54 … aarch64`, `devenv`/`nix`/`direnv` on PATH). The agent prints the `RACHNA-READY` console marker once its vsock listeners are bound, so `rachna start` reports `started` as soon as exec/shell are actually servable. |
 
-The real guest is the one Rachna is designed around; it is opt-in only until
-it has been booted on real hardware, because shipping an unbooted image as
-the default makes a user's first `rachna start` the thing that discovers it
-does not work.
+The real guest is the one Rachna is designed around; it stays opt-in because
+it is ~4× the stand-in's size, not because it is unproven — booting an
+unbooted image as the default would make a user's first `rachna start` the
+thing that discovers it does not work.
 
 Downloading the binary in a **browser** instead will get you a macOS malware
 dialog — `rachna` links Virtualization.framework, which Gatekeeper
