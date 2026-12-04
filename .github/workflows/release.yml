@@ -136,6 +136,14 @@ jobs:
 
   release:
     name: publish the release
+    # The release and guest workflows BOTH publish to the same tag's
+    # release; a shared concurrency group serializes them so
+    # action-gh-release never updates an asset the other job just created
+    # (measured on v0.1.5: 404 "update release asset metadata", job red
+    # although every asset uploaded).
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
     needs: build
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish
     runs-on: ubuntu-24.04
