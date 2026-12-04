@@ -79,7 +79,8 @@ things:
 | | size | what it is |
 |---|---|---|
 | default | ~143 MB | A busybox root. Proven on real hardware, and what `rachna start` boots today. Runs a fixed demo rather than a declared service set. |
-| `RACHNA_GUEST=real` | ~637 MB | `guest/guest.nix` built for real — a NixOS system with systemd, `services.postgresql` as a declared service, and `devenv` in the image. **Built and verified; cannot boot on macOS/VZ yet — measured: its `root.img` is a squashfs and VZ only attaches raw block devices (`the storage device attachment is invalid`). It targets the Linux/Cloud Hypervisor path; an ext4 variant for VZ is the fix.** |
+| `RACHNA_GUEST=real` | ~637 MB | `guest/guest.nix` built for real, squashfs root — a NixOS system with systemd and `devenv` in the image. For the Linux/Cloud Hypervisor path: VZ on macOS cannot attach a squashfs (measured: `the storage device attachment is invalid`). |
+| `RACHNA_GUEST=real-ext4` | larger | The same NixOS guest as a bare ext4 disk — the only root shape VZ attaches on a Mac. **Booted on real hardware: kernel, initrd, ext4 root, systemd activation all pass.** It does not ship the rachna agent yet, so `rachna exec`/shell report "not connected"; use it to boot and inspect the real NixOS system, not yet for exec. |
 
 The real guest is the one Rachna is designed around; it is opt-in only until
 it has been booted on real hardware, because shipping an unbooted image as
@@ -172,7 +173,8 @@ guest — busybox plus the rachna agent, fetched prebuilt (measured live: the
 published stand-in has no `devenv` on PATH). Anything else comes from
 `environment.packages = [ "devenv" "ripgrep" … ]`, fetched host-side into the
 project's own image; `devenv` is also baked into the real NixOS guest
-(`RACHNA_GUEST=real`, built and published but not yet booted).
+(`RACHNA_GUEST=real-ext4`, booted on Apple Silicon; `real` is the squashfs
+shape for the Linux/Cloud Hypervisor path).
 
 `environment.packages` takes **any nixpkgs attribute name**, and Rachna does not
 check the list: Nix does, against the pinned revision, and it gives a better
