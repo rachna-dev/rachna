@@ -9,6 +9,19 @@
   pkgs,
   ...
 }:
+let
+  # The in-guest agent (guest/agent), built from this repo. It has a path
+  # dependency on the lib crate, so the source is the repo root and the
+  # build happens in the agent subdir. cargoHash is the fetchCargoVendor
+  # hash of the workspace lockfile, computed on the pinned rev.
+  rachna-agent = pkgs.rustPlatform.buildRustPackage {
+    pname = "rachna-guest-agent";
+    version = "0.1.0";
+    src = ../.;
+    buildAndTestSubdir = "guest/agent";
+    cargoHash = "sha256-hxY8wGfNjRBd3RSVV5+QBbMqcC+cUNbXG/2rlo0PF5s=";
+  };
+in
 {
   system.stateVersion = "26.11";
 
@@ -272,6 +285,21 @@
   # the old behaviour, so this widens nothing by itself — the kernel
   # parameter is the only way in, and the host writes it from the policy.
   nix.settings.substituters = lib.mkForce [ ];
+  # The agent is the one sanctioned way in: it serves the framed exec
+  # protocol (vsock 42424) and an interactive shell (vsock 42425), so the
+  # host's supervisor connects instead of opening anything itself.
+  systemd.services.rachna-agent = {
+    description = "Rachna guest agent (exec + shell over virtio-vsock)";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "systemd-udev-settle.service" ];
+    serviceConfig = {
+      Type = "simple";
+      ExecStart = "${rachna-agent}/bin/rachna-guest-agent";
+      Restart = "always";
+      RestartSec = 1;
+    };
+  };
+
   systemd.services.rachna-substituters = {
     description = "Apply the substituters the host's policy allows";
     wantedBy = [ "multi-user.target" ];
@@ -865,6 +893,11 @@
   # Every package here was checked to be PREBUILT for aarch64-linux, so
   # this list costs download time rather than build time (`21` §2.1a).
   environment.systemPackages = with pkgs; [
+    # The rachna agent: the ONLY way in (vsock 42424 exec / 42425 shell),
+    # so the audit trail holds (`00` §3). Without it `rachna exec` reports
+    # "not connected".
+    rachna-agent
+
     # devenv itself, so `devenv shell` works inside the guest without the
     # user installing anything. This is the integration `idea.md` §5.2
     # asks for, and it is why the base can stay language-agnostic.
