@@ -341,6 +341,10 @@
                     # the initrd mounts it, finds the closure, then "Switch
                     # Root" fails because /sbin/init and /etc are absent.
                     cp -a ${guestExt4.config.system.build.toplevel}/. "$staging"/
+                    # cp -a preserves the store's 555 mode on the staging
+                    # ROOT itself, and the next mkdir then fails with
+                    # EACCES — measured build failure. Make it writable.
+                    chmod u+w "$staging"
                     # systemd's switch_root execs /sbin/init when NEW_INIT is
                     # empty (verified in the systemd 261 binary: "Failed to
                     # execute /sbin/init"). The toplevel ships /sbin as a
