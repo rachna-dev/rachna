@@ -333,7 +333,11 @@
                     # as symlinks; the targets are in the closure too.
                     while IFS= read -r p; do
                       mkdir -p "$staging$(dirname "$p")"
-                      cp -r --no-preserve=mode,ownership "$p" "$staging$p"
+                      # --preserve=mode: store binaries are 555 and the image
+                      # must keep them executable — measured: without it the
+                      # initrd's switch_root fails with "Init binary
+                      # /nix/store/…/init is not executable".
+                      cp -r --preserve=mode --no-preserve=ownership "$p" "$staging$p"
                     done < ${pkgs.writeClosure [ guestExt4.config.system.build.toplevel ]}
                     # AND the toplevel's contents AT THE ROOT: /init, /bin,
                     # /etc are symlinks into /nix/store, which is now staged.
