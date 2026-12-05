@@ -237,4 +237,30 @@ exclude_re = [
   "in RawMode::enter\\b",
   "replace RawMode::enter ->",
   "impl Drop for RawMode",
+  # The remaining `cfg(target_os = "macos")` items, same class as RawMode
+  # and the macos_vm module above: on the Linux sweep the body is not
+  # compiled, so no test there can kill the mutant. On a Mac these run
+  # through the binary e2e tests (attach_shell = the interactive start,
+  # file_stamp/record_config_change = hot-reload detection,
+  # forward_listener/pump_bytes = port forwarding, detect_tap = the
+  # /dev/bpf capability probe, and all of macos_vm.rs including its free
+  # functions probe_network/bpf_open/bpf_wan/url/describe — the whole file
+  # is `#![cfg(target_os = "macos")]`, so the FILE is excluded, not names).
+  "src/backend/macos_vm\\.rs",
+  "in commands::attach_shell\\b",
+  "replace commands::attach_shell ->",
+  "in commands::file_stamp\\b",
+  "replace commands::file_stamp ->",
+  "in commands::record_config_change\\b",
+  "replace commands::record_config_change",
+  "in commands::detect_tap\\b",
+  "replace commands::detect_tap ->",
+  "in forward_listener\\b",
+  "replace forward_listener ->",
+  "in pump_bytes\\b",
+  "replace pump_bytes",
+  # The `cfg(not(target_os = "macos"))` STUB of binary_has_entitlement
+  # already returns false, so the `with false` mutant is equivalent on
+  # Linux — same class as the `with true` entry above.
+  "replace binary_has_entitlement -> bool with false",
 ]

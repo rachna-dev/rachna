@@ -960,7 +960,9 @@ fn exec_retries_not_connected_silently_but_reports_it_when_it_never_connects() {
         answer(&listener_a, b"ok");
     });
     let (stdout, stderr, code) = run_exec(&proj_a);
-    server_a.join().expect("server");
+    // Not joined: if the binary under test never connects, the server
+    // thread would block the join forever instead of letting the test fail.
+    drop(server_a);
     assert_eq!(code, 0, "the retry must succeed, got {code}: {stderr}");
     assert!(
         stdout.contains("ok\n"),
