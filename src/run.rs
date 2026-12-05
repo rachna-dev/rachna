@@ -743,10 +743,11 @@ pub fn record_snapshot_grants(context: &Context, policy: &Policy) -> Result<(), 
 /// the next resume still asks.
 pub const GRANT_FINGERPRINT_FILE: &str = "grants.fingerprint";
 
-/// The grants a user declined, as the `revoke` commands that remove them.
+/// The grants a user declined, as a selection.
 ///
-/// `00` §3.10c's selective acceptance: the selection **composes an edit**
-/// rather than being stored, so `rachna.nix` stays the only authority.
+/// `00` §3.10c's selective acceptance: the selection is reported, not
+/// stored as an edit — there is no `revoke` command anymore, so
+/// `rachna.nix` stays the only authority and the user edits the file.
 #[must_use]
 pub fn decline(policy: &Policy, keep: &[usize]) -> Selection {
     AccessSummary::new(policy.tier, policy.profile, &policy.grants).select(keep)
@@ -1046,7 +1047,7 @@ mod tests {
         assert!(gate.shown.contains("github.com"), "{}", gate.shown);
         // And the prompt names the command, per `00` §3.3.
         let prompt = gate.prompt.as_deref().expect("a prompt");
-        assert!(prompt.contains("rachna start --accept"), "{prompt}");
+        assert!(prompt.contains("no terminal"), "{prompt}");
         assert!(!gate.summary.is_empty());
     }
 
@@ -1190,7 +1191,7 @@ mod tests {
             .expect("an unapproved set needs input")
         };
         assert!(rendered(true).contains("[a] accept all"));
-        assert!(rendered(false).contains("rachna start --accept"));
+        assert!(rendered(false).contains("no terminal"));
     }
 
     #[test]
@@ -1737,7 +1738,6 @@ mod tests {
 
         let selection = decline(&policy, &keep);
         assert_eq!(selection.rejected().len(), 1);
-        assert_eq!(selection.revocations(), vec!["rachna revoke secret aws"]);
     }
 
     // ---- what is already running ---------------------------------------

@@ -19,7 +19,7 @@
 //! table-testable, which is what makes step 10's "demoable with no VM"
 //! claim checkable rather than aspirational.
 
-use crate::decision::{Access, Category};
+use crate::decision::Category;
 // `ToolKind` is grant.rs's, not a second copy. An earlier version of this
 // module defined its own with FOUR variants against grant.rs's three — two
 // lists that disagreed, and the config parser rejected the spelling `00`
@@ -62,114 +62,7 @@ pub enum Invocation {
 /// means the editor and the fallback snippet are written once.
 ///
 /// # Why these are not in `Command` individually
-///
-/// `21` §2.5 found these seven missing while eight others were correctly
-/// deferred for needing a backend. These need nothing — they edit a file —
-/// which is why they belong here now and the other eight do not.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Edit {
-    /// `rachna allow <category> <target>...`
-    ///
-    /// Grants access. `Access` rather than two bools: `00` §5.3's example
-    /// `allow fs ~/.npmrc --read-only` has to distinguish read from write,
-    /// and `decision.rs` already owns that distinction.
-    Allow {
-        category: Category,
-        targets: Vec<String>,
-        access: Option<Access>,
-    },
-    /// `rachna revoke <category> <target>...`
-    ///
-    /// The inverse of `Allow`, and deliberately the same shape: a user who
-    /// can write the grant can remove it by retyping it with a different
-    /// verb. No `--all`, because `00` §10 is explicit that there is one
-    /// authority and removing a grant you cannot name is how you remove one
-    /// you did not mean to.
-    Revoke {
-        category: Category,
-        targets: Vec<String>,
-    },
-    /// `rachna expose <kind> <name>`
-    ///
-    /// `00` §6.4: exposing a tool is a *declared permission*, not a shim
-    /// directory entry. The kind is required because it decides the scope a
-    /// tool gets — an LSP needs the workspace read-write, a formatter does
-    /// not.
-    Expose { kind: ToolKind, name: String },
-    /// `rachna unexpose <name>`
-    ///
-    /// No kind: the name is already unique in `tools.expose`, and asking for
-    /// the kind again to remove something would mean a user who got it wrong
-    /// could not undo it.
-    Unexpose { name: String },
-    /// `rachna add package <name>`
-    ///
-    /// `00` §5.3's example. The `package` word is kept rather than implied so
-    /// the verb can grow a second noun without changing meaning.
-    AddPackage { name: String },
-    /// `rachna port <number>`
-    ///
-    /// A `u16` because that is what a port is; a port of 70000 is a usage
-    /// error caught by the parser rather than a policy error caught later.
-    Port { number: u16 },
-    /// `rachna set <path> <value>`
-    ///
-    /// `00` §5.3's example is `set resources.memory 8GB`. The path is not
-    /// validated here: `00` §5.3 rule 4 requires an unknown key to be an
-    /// **error**, and the thing that can tell is `lib.evalModules`, not a
-    /// parser. Refusing here on a guess would reject valid options.
-    Set { path: String, value: String },
-    /// `rachna secret <name>`
-    ///
-    /// Declares a credential placeholder (`00` §3.6). Name only — the same
-    /// rule as [`Grant::Secret`](crate::grant::Grant::Secret), which holds a
-    /// name and never a value, so a secret cannot reach the store or a log by
-    /// passing through this type.
-    Secret { name: String },
-}
-
-impl Edit {
-    /// The verb a user typed to ask for this edit.
-    #[must_use]
-    pub const fn verb(&self) -> &'static str {
-        match self {
-            Self::Allow { .. } => "allow",
-            Self::Revoke { .. } => "revoke",
-            Self::Expose { .. } => "expose",
-            Self::Unexpose { .. } => "unexpose",
-            Self::AddPackage { .. } => "add",
-            Self::Port { .. } => "port",
-            Self::Set { .. } => "set",
-            Self::Secret { .. } => "secret",
-        }
-    }
-
-    /// Whether this edit widens what the project may do.
-    ///
-    /// The distinction `00` §3 rests on, surfaced as a question the type can
-    /// answer: a widening edit is one a reviewer must look at, and
-    /// `rachna.nix` landing in a diff is the whole review mechanism. Removing
-    /// access needs no such scrutiny.
-    ///
-    /// `Set` counts as widening because `resources.memory` and
-    /// `isolation.network.default` go through the same verb, and a parser
-    /// cannot tell which without the module schema. Treating the unknown case
-    /// as widening is the safe direction.
-    #[must_use]
-    pub const fn widens_access(&self) -> bool {
-        match self {
-            Self::Allow { .. }
-            | Self::Expose { .. }
-            | Self::AddPackage { .. }
-            | Self::Port { .. }
-            | Self::Secret { .. }
-            | Self::Set { .. } => true,
-            Self::Revoke { .. } | Self::Unexpose { .. } => false,
-        }
-    }
-}
-
-/// A `rachna` subcommand.
+////// A `rachna` subcommand.
 ///
 /// `00-PRODUCT.md` §5.2 lists the surface. Only the verbs reachable without a
 /// hypervisor are represented so far — the rest land with the backend, and
@@ -179,18 +72,16 @@ impl Edit {
 pub enum Command {
     /// `rachna init [--template <url>]`
     Init { template: Option<String> },
-    /// `rachna start [--accept]`
+    /// `rachna start`
     ///
     /// Also the resume path: there is no separate `resume` verb.
     ///
-    /// `--accept` acknowledges the access summary **in CI only**. At a
-    /// terminal it is ignored, because `00` §3.10c makes the gate a
-    /// keypress: a flag that worked interactively would let a user accept a
-    /// cloned config's permissions in the same breath as asking to start
-    /// it, which is the one thing the gate exists to prevent.
+    /// The access summary is printed every time. At a terminal the gate
+    /// waits for a keypress (`00` §3.10c: a flag that worked interactively
+    /// would let a user accept a cloned config's permissions in the same
+    /// breath as asking to start it); with no terminal — a pipeline or CI —
+    /// there is no keypress to wait for, so it accepts after printing.
     Start {
-        /// Acknowledge the access summary. **CI only** — ignored at a TTY.
-        accept: bool,
         /// Hold the guest rather than spawning a supervisor.
         ///
         /// Internal. A VZ guest lives inside its creating process (`02`
@@ -254,12 +145,6 @@ pub enum Command {
     Audit { narrow: bool, ci: bool },
     /// `rachna explain <run-id>`
     Explain { run_id: String },
-    /// A change to `rachna.nix`: `allow`, `revoke`, `expose`, `unexpose`,
-    /// `add`, `port`, `set` or `secret`.
-    ///
-    /// One variant rather than eight, because `00` §5.3 rule 2 applies
-    /// identically to all of them — see [`Edit`].
-    Edit(Edit),
     /// `rachna --version`
     Version,
     /// `rachna --help` or no arguments.
@@ -285,12 +170,7 @@ impl Command {
     #[must_use]
     pub const fn is_unimplemented(&self) -> bool {
         match *self {
-            // `00` §5.3's editing verbs wait on the CST editor.
-            Self::Edit(_)
-            | Self::Doctor
-            | Self::Config { .. }
-            | Self::Audit { .. }
-            | Self::Explain { .. } => true,
+            Self::Doctor | Self::Config { .. } | Self::Audit { .. } | Self::Explain { .. } => true,
             Self::Init { .. }
             | Self::Start { .. }
             | Self::Stop
@@ -336,9 +216,6 @@ impl Command {
             },
             Self::Audit { .. } => "audit",
             Self::Explain { .. } => "explain",
-            // Delegated rather than listed: the edit verbs' names live on
-            // `Edit`, so there is one list, not two that can disagree.
-            Self::Edit(edit) => edit.verb(),
             Self::Version => "--version",
             Self::Help => "--help",
         }
@@ -440,7 +317,19 @@ impl fmt::Display for CliError {
         match self {
             Self::UnknownCommand { given, suggestion } => {
                 write!(f, "unknown command `{given}`")?;
-                if let Some(suggestion) = suggestion {
+                // The deleted editing verbs get a specific answer rather
+                // than a nearest-neighbour guess: they were removed on
+                // purpose, and the user's intent is "change the config" —
+                // the answer is the file, which is the only authority.
+                const REMOVED_EDITORS: [&str; 8] = [
+                    "allow", "revoke", "expose", "unexpose", "add", "port", "set", "secret",
+                ];
+                if REMOVED_EDITORS.contains(&given.as_str()) {
+                    write!(
+                        f,
+                        " — rachna does not edit rachna.nix; edit the file by hand"
+                    )?;
+                } else if let Some(suggestion) = suggestion {
                     write!(f, " — did you mean `{suggestion}`?")?;
                 }
                 Ok(())
@@ -598,16 +487,6 @@ const COMMANDS: &[&str] = &[
     "config",
     "audit",
     "explain",
-    // The `rachna.nix`-editing verbs (`00` §5.3). `21` §2.5 found these
-    // missing from step 10 while the backend verbs were correctly deferred.
-    "allow",
-    "revoke",
-    "expose",
-    "unexpose",
-    "add",
-    "port",
-    "set",
-    "secret",
 ];
 
 fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
@@ -638,14 +517,6 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         "config" => parse_config(rest),
         "audit" => parse_audit(rest),
         "explain" => parse_explain(rest),
-        "allow" => parse_allow(rest),
-        "revoke" => parse_revoke(rest),
-        "expose" => parse_expose(rest),
-        "unexpose" => parse_unexpose(rest),
-        "add" => parse_add(rest),
-        "port" => parse_port(rest),
-        "set" => parse_set(rest),
-        "secret" => parse_secret(rest),
         other => Err(CliError::UnknownCommand {
             given: other.to_owned(),
             suggestion: nearest_command(other),
@@ -682,11 +553,9 @@ fn parse_init(args: &[OsString]) -> Result<Command, CliError> {
 }
 
 fn parse_start(args: &[OsString]) -> Result<Command, CliError> {
-    let mut accept = false;
     let mut supervise = false;
     for arg in args {
         match arg.to_string_lossy().as_ref() {
-            "--accept" => accept = true,
             // Internal: how `start` re-executes itself to HOLD the guest.
             // Parsed here rather than sniffed from `argv` in `main`,
             // because this parser rejects unknown flags and a flag the
@@ -703,7 +572,7 @@ fn parse_start(args: &[OsString]) -> Result<Command, CliError> {
             }
         }
     }
-    Ok(Command::Start { accept, supervise })
+    Ok(Command::Start { supervise })
 }
 
 /// `suspend [name]` and `resume [name]`.
@@ -822,278 +691,6 @@ fn parse_explain(args: &[OsString]) -> Result<Command, CliError> {
     expect_no_args("explain", &args[1..], Command::Explain { run_id })
 }
 
-/// A category plus one or more targets, shared by `allow` and `revoke`.
-///
-/// One function because the two verbs take the same arguments and must
-/// disagree about nothing: a user who can write a grant must be able to name
-/// it identically to remove it.
-fn parse_category_and_targets(
-    command: &'static str,
-    args: &[OsString],
-) -> Result<(Category, Vec<String>, Option<Access>), CliError> {
-    let mut category_word = None;
-    let mut targets = Vec::new();
-    let mut read_only = false;
-    let mut read_write = false;
-
-    for arg in args {
-        let word = arg.to_string_lossy();
-        match word.as_ref() {
-            "--read-only" => read_only = true,
-            "--read-write" => read_write = true,
-            flag if flag.starts_with("--") => {
-                return Err(CliError::UnexpectedFlag {
-                    command,
-                    flag: flag.to_owned(),
-                })
-            }
-            _ if category_word.is_none() => {
-                category_word = Some(
-                    arg.to_str()
-                        .ok_or(CliError::NotUtf8 { command })?
-                        .to_owned(),
-                );
-            }
-            _ => targets.push(
-                arg.to_str()
-                    .ok_or(CliError::NotUtf8 { command })?
-                    .to_owned(),
-            ),
-        }
-    }
-
-    // Both flags given is a contradiction, not a widening: silently picking
-    // read-write would grant more than one of the two things the user asked
-    // for, and picking read-only would grant less. Refusing makes them say.
-    if read_only && read_write {
-        return Err(CliError::ConflictingFlags {
-            first: "--read-only",
-            second: "--read-write",
-        });
-    }
-
-    let word = category_word.ok_or(CliError::MissingArgument {
-        command,
-        what: "a category: network, fs, port, secret or tool",
-    })?;
-    // Parsed through `Category` rather than kept as a `String`, so
-    // `rachna allow nework github.com` is a usage error here instead of a
-    // confusing policy error much later. `Category::parse` lives next to
-    // `as_str`, which is the one definition of these words.
-    let category = Category::parse(&word).ok_or(CliError::UnknownCategory { given: word })?;
-
-    if targets.is_empty() {
-        return Err(CliError::MissingArgument {
-            command,
-            what: "at least one target",
-        });
-    }
-
-    let access = match (read_only, read_write) {
-        (true, _) => Some(Access::ReadOnly),
-        (_, true) => Some(Access::ReadWrite),
-        _ => None,
-    };
-    Ok((category, targets, access))
-}
-
-fn parse_allow(args: &[OsString]) -> Result<Command, CliError> {
-    let (category, targets, access) = parse_category_and_targets("allow", args)?;
-    Ok(Command::Edit(Edit::Allow {
-        category,
-        targets,
-        access,
-    }))
-}
-
-fn parse_revoke(args: &[OsString]) -> Result<Command, CliError> {
-    // `revoke` accepts the access flags and ignores them rather than
-    // refusing: a user copying their own `allow` line and changing the verb
-    // is doing the obvious thing, and `fs ~/.npmrc --read-only` names exactly
-    // one grant whether or not the flag is repeated.
-    let (category, targets, _) = parse_category_and_targets("revoke", args)?;
-    Ok(Command::Edit(Edit::Revoke { category, targets }))
-}
-
-fn parse_expose(args: &[OsString]) -> Result<Command, CliError> {
-    let mut words = Vec::new();
-    for arg in args {
-        let word = arg.to_string_lossy();
-        if word.starts_with("--") {
-            return Err(CliError::UnexpectedFlag {
-                command: "expose",
-                flag: word.into_owned(),
-            });
-        }
-        words.push(
-            arg.to_str()
-                .ok_or(CliError::NotUtf8 { command: "expose" })?,
-        );
-    }
-    let (kind_word, name) = match words.as_slice() {
-        [] => {
-            return Err(CliError::MissingArgument {
-                command: "expose",
-                what: "a kind: lsp, formatter, debugger or command",
-            })
-        }
-        [_] => {
-            return Err(CliError::MissingArgument {
-                command: "expose",
-                what: "the tool's name, as in `expose formatter prettier`",
-            })
-        }
-        [kind, name] => (*kind, *name),
-        // Deliberately refused rather than exposing the first: `00` §6.4
-        // gives each tool its own scope, so two names mean two decisions.
-        _ => {
-            return Err(CliError::TooManyArguments {
-                command: "expose",
-                expected: "one kind and one tool name",
-            })
-        }
-    };
-    let kind = ToolKind::parse(kind_word).ok_or(CliError::UnknownToolKind {
-        given: kind_word.to_owned(),
-    })?;
-    Ok(Command::Edit(Edit::Expose {
-        kind,
-        name: name.to_owned(),
-    }))
-}
-
-fn parse_unexpose(args: &[OsString]) -> Result<Command, CliError> {
-    let name = exactly_one("unexpose", args, "the tool's name")?;
-    Ok(Command::Edit(Edit::Unexpose { name }))
-}
-
-fn parse_add(args: &[OsString]) -> Result<Command, CliError> {
-    let mut words = Vec::new();
-    for arg in args {
-        let word = arg.to_string_lossy();
-        if word.starts_with("--") {
-            return Err(CliError::UnexpectedFlag {
-                command: "add",
-                flag: word.into_owned(),
-            });
-        }
-        words.push(arg.to_str().ok_or(CliError::NotUtf8 { command: "add" })?);
-    }
-    match words.as_slice() {
-        // `00` §5.3's spelling is `add package <name>`. The noun is required
-        // rather than implied so a future `add service` cannot change what an
-        // existing command means.
-        ["package", name] => Ok(Command::Edit(Edit::AddPackage {
-            name: (*name).to_owned(),
-        })),
-        [] => Err(CliError::MissingArgument {
-            command: "add",
-            what: "what to add: `add package <name>`",
-        }),
-        [other] => Err(CliError::UnknownNoun {
-            command: "add",
-            given: (*other).to_owned(),
-            expected: "package",
-        }),
-        [other, ..] if *other != "package" => Err(CliError::UnknownNoun {
-            command: "add",
-            given: (*other).to_owned(),
-            expected: "package",
-        }),
-        _ => Err(CliError::TooManyArguments {
-            command: "add",
-            expected: "one package name",
-        }),
-    }
-}
-
-fn parse_port(args: &[OsString]) -> Result<Command, CliError> {
-    let word = exactly_one("port", args, "a port number")?;
-    // A port is a `u16`, so 70000 is refused here rather than becoming a
-    // policy error later. `00` §3.3's rule applies: say what is wrong at the
-    // point the user can still fix it cheaply.
-    let number: u16 = word
-        .parse()
-        .map_err(|_| CliError::NotAPort { given: word })?;
-    if number == 0 {
-        return Err(CliError::NotAPort {
-            given: "0".to_owned(),
-        });
-    }
-    Ok(Command::Edit(Edit::Port { number }))
-}
-
-fn parse_set(args: &[OsString]) -> Result<Command, CliError> {
-    let mut words = Vec::new();
-    for arg in args {
-        let word = arg.to_string_lossy();
-        // Checked before collecting, because a value may legitimately look
-        // like a flag (`set isolation.network.default --deny` is a user
-        // meaning `deny`), and guessing which is which is worse than asking.
-        if word.starts_with("--") {
-            return Err(CliError::UnexpectedFlag {
-                command: "set",
-                flag: word.into_owned(),
-            });
-        }
-        words.push(arg.to_str().ok_or(CliError::NotUtf8 { command: "set" })?);
-    }
-    match words.as_slice() {
-        [path, value] => Ok(Command::Edit(Edit::Set {
-            path: (*path).to_owned(),
-            value: (*value).to_owned(),
-        })),
-        [] => Err(CliError::MissingArgument {
-            command: "set",
-            what: "an option path, as in `set resources.memory 8GB`",
-        }),
-        [_] => Err(CliError::MissingArgument {
-            command: "set",
-            what: "a value for that option",
-        }),
-        _ => Err(CliError::TooManyArguments {
-            command: "set",
-            expected: "one option path and one value",
-        }),
-    }
-}
-
-fn parse_secret(args: &[OsString]) -> Result<Command, CliError> {
-    let name = exactly_one("secret", args, "the secret's name")?;
-    Ok(Command::Edit(Edit::Secret { name }))
-}
-
-/// Exactly one non-flag argument, or a specific error about what was wrong.
-///
-/// Shared by the three verbs that take a single name, so "none given" and
-/// "two given" are distinguished identically everywhere rather than
-/// three times with slightly different wording.
-fn exactly_one(
-    command: &'static str,
-    args: &[OsString],
-    what: &'static str,
-) -> Result<String, CliError> {
-    let mut found = None;
-    for arg in args {
-        let word = arg.to_string_lossy();
-        if word.starts_with("--") {
-            return Err(CliError::UnexpectedFlag {
-                command,
-                flag: word.into_owned(),
-            });
-        }
-        let value = arg.to_str().ok_or(CliError::NotUtf8 { command })?;
-        if found.is_some() {
-            return Err(CliError::TooManyArguments {
-                command,
-                expected: what,
-            });
-        }
-        found = Some(value.to_owned());
-    }
-    found.ok_or(CliError::MissingArgument { command, what })
-}
-
 fn expect_no_args(
     command: &'static str,
     args: &[OsString],
@@ -1146,14 +743,15 @@ USAGE
 
 ENVIRONMENT
   init [--template <url>]   write a starting rachna.nix
-  start [--accept]          start or resume, then at a terminal drop you
+  start                     start or resume, then at a terminal drop you
                             into the guest shell (exit leaves it running;
                             `rachna stop` stops it). Builds the project's
                             guest image first if rachna.nix declares
                             packages and none is built yet. Shows what
-                            rachna.nix permits every time; asks for `a`
-                            when the grants are new or wider. --accept is
-                            for CI only — at a terminal it is ignored
+                            rachna.nix permits every time; at a terminal
+                            asks for `a` when the grants are new or wider,
+                            and with no terminal (CI/pipeline) accepts
+                            after printing the summary
   stop                      stop the environment, discarding its state
   suspend [name]            write the guest's memory to disk and stop
   resume [name]             bring a suspended environment back
@@ -1173,22 +771,6 @@ CONFIG
   config diff               live runtime versus the file
   config validate           check without applying
 
-PERMISSIONS  (every one of these edits rachna.nix; there is no
-              temporary grant, because rachna.nix is the only authority)
-  allow <category> <target>...
-                            add a grant. category is one of:
-                            network, fs, port, secret, tool
-                            fs takes --read-only or --read-write
-  revoke <category> <target>...
-                            remove a grant, named the same way
-  expose <kind> <name>      declare a tool. kind is one of:
-                            lsp, formatter, debugger, command
-  unexpose <name>           stop declaring a tool
-  add package <name>        add a package to the environment
-  port <number>             forward a port
-  set <path> <value>        set an option, e.g. set resources.memory 8GB
-  secret <NAME>             declare a credential placeholder: the guest\n                            gets <NAME>=rachna-placeholder-<NAME>
-
 AUDIT
   audit [--narrow] [--ci]   find unused and over-broad grants
   explain <run-id>          every decision in one run
@@ -1196,8 +778,8 @@ AUDIT
   --version                 print the version
   --help                    this text
 
-rachna.nix is the only authority. Every command above that changes
-permissions edits that file; nothing grants anything that is not written
+rachna.nix is the only authority — rachna has no command that edits it,
+so nothing grants anything that is not written
 down.
 ",
         version = crate::version()
@@ -1328,8 +910,12 @@ mod tests {
         // commands by hand and then failed to notice seven verbs being added,
         // which is the exact drift it exists to prevent: a test with its own
         // copy of the list only checks the copy.
+        // 11 = the lifecycle verbs after the eight rachna.nix-editing
+        // verbs were deliberately removed (the file is the only authority;
+        // no command edits it). The bound exists to catch dispatch and
+        // COMMANDS drifting apart, not to pin a product decision.
         assert!(
-            COMMANDS.len() >= 16,
+            COMMANDS.len() >= 11,
             "COMMANDS has shrunk to {}; is dispatch still reading it?",
             COMMANDS.len()
         );
@@ -1404,7 +990,7 @@ mod tests {
                 "`{phrase}` parses but is undocumented in help"
             );
         }
-        for flag in ["--template", "--accept", "--narrow", "--ci", "--read-only"] {
+        for flag in ["--template", "--narrow", "--ci"] {
             assert!(
                 text.contains(flag),
                 "`{flag}` is accepted but undocumented in help"
@@ -1417,249 +1003,6 @@ mod tests {
     }
 
     // ---- the rachna.nix-editing verbs (00 §5.3, found missing by 21 §2.5)
-
-    #[test]
-    fn every_edit_verb_parses_the_spec_example_verbatim() {
-        // `00` §5.3 gives six concrete examples. They are typed here exactly
-        // as written, because a surface that does not accept its own
-        // documentation is a surface that was never run.
-        assert_eq!(
-            command(&["rachna", "allow", "network", "registry.npmjs.org"]),
-            Command::Edit(Edit::Allow {
-                category: Category::Network,
-                targets: vec!["registry.npmjs.org".to_owned()],
-                access: None,
-            })
-        );
-        assert_eq!(
-            command(&["rachna", "allow", "fs", "~/.npmrc", "--read-only"]),
-            Command::Edit(Edit::Allow {
-                category: Category::Filesystem,
-                targets: vec!["~/.npmrc".to_owned()],
-                access: Some(Access::ReadOnly),
-            })
-        );
-        assert_eq!(
-            command(&["rachna", "expose", "formatter", "prettier"]),
-            Command::Edit(Edit::Expose {
-                kind: ToolKind::Formatter,
-                name: "prettier".to_owned(),
-            })
-        );
-        assert_eq!(
-            command(&["rachna", "add", "package", "postgresql_16"]),
-            Command::Edit(Edit::AddPackage {
-                name: "postgresql_16".to_owned(),
-            })
-        );
-        assert_eq!(
-            command(&["rachna", "port", "3000"]),
-            Command::Edit(Edit::Port { number: 3000 })
-        );
-        assert_eq!(
-            command(&["rachna", "set", "resources.memory", "8GB"]),
-            Command::Edit(Edit::Set {
-                path: "resources.memory".to_owned(),
-                value: "8GB".to_owned(),
-            })
-        );
-    }
-
-    #[test]
-    fn a_misspelled_category_is_refused_at_parse_time() {
-        // The reason `Category` replaced a `String`. Previously
-        // `allow nework github.com` parsed fine and failed somewhere later —
-        // the same "declared and silently means nothing" shape `00` §5.3
-        // rule 4 rejects for config keys.
-        //
-        // First assert the attack target exists: the correct spelling works.
-        assert!(matches!(
-            command(&["rachna", "allow", "network", "x"]),
-            Command::Edit(Edit::Allow { .. })
-        ));
-
-        let error = parse(&["rachna", "allow", "nework", "github.com"])
-            .expect_err("a misspelled category must not parse");
-        assert!(matches!(error, CliError::UnknownCategory { .. }), "{error}");
-        // The message lists the valid set, so the user does not go looking.
-        let text = error.to_string();
-        for category in Category::ALL {
-            assert!(
-                text.contains(category.as_str()),
-                "the error omits `{category}`: {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_misspelled_tool_kind_is_refused_and_lists_the_kinds() {
-        assert!(matches!(
-            command(&["rachna", "expose", "lsp", "rust-analyzer"]),
-            Command::Edit(Edit::Expose { .. })
-        ));
-        let error = parse(&["rachna", "expose", "linter", "eslint"])
-            .expect_err("`linter` is not one of 00 §6.4's kinds");
-        assert!(matches!(error, CliError::UnknownToolKind { .. }), "{error}");
-        let text = error.to_string();
-        for kind in ToolKind::ALL {
-            assert!(
-                text.contains(kind.as_str()),
-                "the error omits `{}`",
-                kind.as_str()
-            );
-        }
-    }
-
-    #[test]
-    fn every_tool_kind_round_trips() {
-        for kind in ToolKind::ALL {
-            assert_eq!(ToolKind::parse(kind.as_str()), Some(kind));
-            assert_eq!(
-                command(&["rachna", "expose", kind.as_str(), "t"]),
-                Command::Edit(Edit::Expose {
-                    kind,
-                    name: "t".to_owned(),
-                })
-            );
-        }
-        for rejected in ["", "LSP", "lint", "formatters"] {
-            assert_eq!(ToolKind::parse(rejected), None, "`{rejected}` accepted");
-        }
-    }
-
-    #[test]
-    fn a_port_outside_the_range_is_a_usage_error_not_a_policy_error() {
-        // Caught where the user can still fix it cheaply, rather than
-        // becoming a confusing failure after the config is written.
-        assert_eq!(
-            command(&["rachna", "port", "65535"]),
-            Command::Edit(Edit::Port { number: 65535 })
-        );
-        for rejected in ["70000", "-1", "0", "3000.5", "http", ""] {
-            let error =
-                parse(&["rachna", "port", rejected]).expect_err("`{rejected}` is not a port");
-            assert!(
-                matches!(error, CliError::NotAPort { .. }),
-                "`{rejected}` gave {error:?}"
-            );
-            assert!(
-                error.to_string().contains("1 to 65535"),
-                "the error must say the range"
-            );
-        }
-    }
-
-    #[test]
-    fn a_verb_taking_one_name_refuses_none_and_refuses_two() {
-        // Both directions, because "too few" and "too many" have different
-        // fixes and a single `Missing` for both would mislead.
-        for verb in ["unexpose", "secret"] {
-            let missing = parse(&["rachna", verb]).expect_err("needs a name");
-            assert!(
-                matches!(missing, CliError::MissingArgument { .. }),
-                "{verb}: {missing:?}"
-            );
-            let extra = parse(&["rachna", verb, "one", "two"]).expect_err("takes one name");
-            assert!(
-                matches!(extra, CliError::TooManyArguments { .. }),
-                "{verb}: {extra:?}"
-            );
-        }
-        // And one name works, so the above is not rejecting everything.
-        assert_eq!(
-            command(&["rachna", "unexpose", "lldb-dap"]),
-            Command::Edit(Edit::Unexpose {
-                name: "lldb-dap".to_owned(),
-            })
-        );
-        assert_eq!(
-            command(&["rachna", "secret", "AWS_ACCESS_KEY_ID"]),
-            Command::Edit(Edit::Secret {
-                name: "AWS_ACCESS_KEY_ID".to_owned(),
-            })
-        );
-    }
-
-    #[test]
-    fn add_requires_its_noun_and_names_the_one_it_knows() {
-        let unknown = parse(&["rachna", "add", "service", "redis"])
-            .expect_err("`service` is not a thing to add");
-        assert!(
-            matches!(unknown, CliError::UnknownNoun { .. }),
-            "{unknown:?}"
-        );
-        assert!(unknown.to_string().contains("package"), "{unknown}");
-        // A bare `add` says what shape it wants rather than only refusing.
-        let bare = parse(&["rachna", "add"]).expect_err("needs a noun");
-        assert!(bare.to_string().contains("add package"), "{bare}");
-    }
-
-    #[test]
-    fn add_package_parses_and_a_single_unknown_noun_is_named() {
-        // The success case pins the guard: `[other, ..] if *other !=
-        // "package"` must NOT fire for `add package jq`, and the single-word
-        // `[other]` arm must fire for `add service`.
-        assert_eq!(
-            command(&["rachna", "add", "package", "jq"]),
-            Command::Edit(Edit::AddPackage {
-                name: "jq".to_owned()
-            })
-        );
-        let one = parse(&["rachna", "add", "service"]).expect_err("not a noun");
-        assert!(
-            matches!(&one, CliError::UnknownNoun { given, expected, .. } if given == "service" && *expected == "package"),
-            "{one:?}"
-        );
-        // `add package` with no name: deleting the `[other]` arm would send
-        // this to the `_` catch-all (TooManyArguments) instead, because
-        // `[other, ..] if *other != "package"` rejects "package" — so this
-        // assertion is what kills `delete match arm [other] in parse_add`.
-        let bare = parse(&["rachna", "add", "package"]).expect_err("no name");
-        assert!(
-            matches!(&bare, CliError::UnknownNoun { given, .. } if given == "package"),
-            "{bare:?}"
-        );
-    }
-
-    #[test]
-    fn expose_needs_a_kind_then_a_name() {
-        let bare = parse(&["rachna", "expose"]).expect_err("needs a kind");
-        assert!(
-            matches!(&bare, CliError::MissingArgument { what, .. } if what.contains("a kind")),
-            "{bare:?}"
-        );
-        let one = parse(&["rachna", "expose", "lsp"]).expect_err("needs a name");
-        assert!(
-            matches!(&one, CliError::MissingArgument { what, .. } if what.contains("name")),
-            "{one:?}"
-        );
-    }
-
-    #[test]
-    fn set_with_no_args_is_a_missing_path_not_a_count_complaint() {
-        // The `[]` arm must stay distinct from the catch-all: deleting it
-        // makes `set` bare fall through to TooManyArguments, whose message
-        // also contains "option path" — so the variant, not the substring,
-        // is what pins the arm.
-        let bare = parse(&["rachna", "set"]).expect_err("needs a path");
-        assert!(
-            matches!(&bare, CliError::MissingArgument { what, .. } if what.contains("an option path")),
-            "{bare:?}"
-        );
-    }
-
-    #[test]
-    fn a_read_write_flag_alone_means_read_write() {
-        // The `(_, true)` arm of the access match: without it, `--read-write`
-        // alone parses as `None` and the grant silently becomes read-only —
-        // the safe-looking direction of a wrong answer.
-        match command(&["rachna", "allow", "fs", "/tmp", "--read-write"]) {
-            Command::Edit(Edit::Allow { access, .. }) => {
-                assert_eq!(access, Some(Access::ReadWrite));
-            }
-            other => panic!("{other:?}"),
-        }
-    }
 
     #[test]
     fn exec_joins_its_words_into_one_shell_line() {
@@ -1725,13 +1068,7 @@ mod tests {
         // the prompt advertise a verb that exits 70. Pin every variant.
         for (cmd, unimplemented) in [
             (Command::Init { template: None }, false),
-            (
-                Command::Start {
-                    accept: false,
-                    supervise: false,
-                },
-                false,
-            ),
+            (Command::Start { supervise: false }, false),
             (Command::Stop, false),
             (Command::Suspend { name: None }, false),
             (Command::Resume { name: None }, false),
@@ -1774,143 +1111,8 @@ mod tests {
                 },
                 true,
             ),
-            (
-                Command::Edit(Edit::Allow {
-                    category: Category::Network,
-                    targets: vec!["example.com:443".to_owned()],
-                    access: None,
-                }),
-                true,
-            ),
         ] {
             assert_eq!(cmd.is_unimplemented(), unimplemented, "{cmd:?}");
-        }
-    }
-
-    #[test]
-    fn set_needs_both_halves_and_distinguishes_which_is_missing() {
-        let no_path = parse(&["rachna", "set"]).expect_err("needs a path");
-        assert!(no_path.to_string().contains("option path"), "{no_path}");
-        let no_value = parse(&["rachna", "set", "resources.memory"]).expect_err("needs a value");
-        assert!(no_value.to_string().contains("a value"), "{no_value}");
-        // An option path is NOT validated here: `00` §5.3 rule 4 makes an
-        // unknown key an error, and the thing that can tell is
-        // `lib.evalModules`. Refusing on a guess would reject valid options,
-        // so a plausible-but-unknown path must parse.
-        assert_eq!(
-            command(&["rachna", "set", "some.future.option", "v"]),
-            Command::Edit(Edit::Set {
-                path: "some.future.option".to_owned(),
-                value: "v".to_owned(),
-            })
-        );
-    }
-
-    #[test]
-    fn revoke_takes_exactly_what_allow_takes() {
-        // The property that matters: a user must be able to remove a grant by
-        // retyping the line that created it with a different verb. If the two
-        // parsers ever diverge, a grant becomes unremovable by the obvious
-        // means.
-        for args in [
-            vec!["network", "github.com"],
-            vec!["fs", "~/.npmrc", "--read-only"],
-            vec!["secret", "AWS_SECRET"],
-            vec!["network", "a.com", "b.com", "c.com"],
-        ] {
-            let mut allow_parts = vec!["rachna", "allow"];
-            allow_parts.extend(args.iter().copied());
-            let mut revoke_parts = vec!["rachna", "revoke"];
-            revoke_parts.extend(args.iter().copied());
-
-            let Command::Edit(Edit::Allow {
-                category: ac,
-                targets: at,
-                ..
-            }) = command(&allow_parts)
-            else {
-                panic!("allow {args:?} did not parse as an allow")
-            };
-            let Command::Edit(Edit::Revoke {
-                category: rc,
-                targets: rt,
-            }) = command(&revoke_parts)
-            else {
-                panic!("revoke {args:?} did not parse as a revoke")
-            };
-            assert_eq!(ac, rc, "{args:?} disagreed on category");
-            assert_eq!(at, rt, "{args:?} disagreed on targets");
-        }
-    }
-
-    #[test]
-    fn an_edit_knows_whether_it_widens_access() {
-        // The distinction a reviewer needs: `rachna.nix` in a diff is the
-        // whole review mechanism, so "does this grant more" must be a
-        // question the type answers rather than a judgement at a call site.
-        let widening = [
-            Edit::Allow {
-                category: Category::Network,
-                targets: vec!["x".to_owned()],
-                access: None,
-            },
-            Edit::Expose {
-                kind: ToolKind::Lsp,
-                name: "t".to_owned(),
-            },
-            Edit::AddPackage {
-                name: "p".to_owned(),
-            },
-            Edit::Port { number: 1 },
-            Edit::Secret {
-                name: "s".to_owned(),
-            },
-            // `set` counts as widening because a parser cannot tell
-            // `resources.memory` from `isolation.network.default` without the
-            // module schema, and unknown must mean "look at it".
-            Edit::Set {
-                path: "p".to_owned(),
-                value: "v".to_owned(),
-            },
-        ];
-        for edit in widening {
-            assert!(edit.widens_access(), "{edit:?} should widen");
-        }
-        let narrowing = [
-            Edit::Revoke {
-                category: Category::Network,
-                targets: vec!["x".to_owned()],
-            },
-            Edit::Unexpose {
-                name: "t".to_owned(),
-            },
-        ];
-        for edit in narrowing {
-            assert!(!edit.widens_access(), "{edit:?} should not widen");
-        }
-    }
-
-    #[test]
-    fn no_edit_verb_silently_accepts_an_unknown_flag() {
-        // `00` §5.3 rule 1: there is no `--persist`, because there is no
-        // non-persistent alternative. A user who types one must be told,
-        // not quietly ignored — an ignored flag means the user believes
-        // something happened that did not.
-        for parts in [
-            vec!["rachna", "allow", "network", "x", "--persist"],
-            vec!["rachna", "revoke", "network", "x", "--once"],
-            vec!["rachna", "expose", "lsp", "t", "--global"],
-            vec!["rachna", "unexpose", "t", "--force"],
-            vec!["rachna", "add", "package", "p", "--dev"],
-            vec!["rachna", "port", "3000", "--host"],
-            vec!["rachna", "set", "a.b", "--deny"],
-            vec!["rachna", "secret", "S", "--env"],
-        ] {
-            let error = parse(&parts).expect_err("an unknown flag must be refused");
-            assert!(
-                matches!(error, CliError::UnexpectedFlag { .. }),
-                "{parts:?} gave {error:?}"
-            );
         }
     }
 
@@ -1938,10 +1140,7 @@ mod tests {
         // distinct round-trips.
         let commands = [
             Command::Init { template: None },
-            Command::Start {
-                accept: false,
-                supervise: false,
-            },
+            Command::Start { supervise: false },
             Command::Stop,
             Command::Status,
             Command::Doctor,
@@ -1972,19 +1171,12 @@ mod tests {
         // The two verbs that need an argument, checked separately because
         // they cannot round-trip from the verb alone.
         assert_eq!(command(&["rachna", "explain", "run/x"]).verb(), "explain");
-        assert_eq!(
-            command(&["rachna", "allow", "network", "crates.io"]).verb(),
-            "allow"
-        );
 
         // And no two commands share a name, which is what makes the verb
         // usable in a message at all.
         let mut names: Vec<&str> = [
             Command::Init { template: None },
-            Command::Start {
-                accept: false,
-                supervise: false,
-            },
+            Command::Start { supervise: false },
             Command::Stop,
             Command::Status,
             Command::Doctor,
@@ -2004,11 +1196,6 @@ mod tests {
             Command::Explain {
                 run_id: "r".to_owned(),
             },
-            Command::Edit(Edit::Allow {
-                category: Category::Network,
-                targets: vec![],
-                access: None,
-            }),
             Command::Version,
             Command::Help,
         ]
@@ -2019,6 +1206,31 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), total, "two commands report the same verb");
+    }
+
+    #[test]
+    fn a_deleted_edit_verb_points_at_the_file_not_a_guess() {
+        for verb in [
+            "allow", "revoke", "expose", "unexpose", "add", "port", "set", "secret",
+        ] {
+            let err = parse(&["rachna", verb, "x"]).expect_err("deleted verb must not parse");
+            let text = err.to_string();
+            assert!(
+                text.contains("edit the file by hand"),
+                "`{verb}` did not point at rachna.nix: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_removed_accept_flag_is_a_usage_error_naming_the_flag() {
+        let err = parse(&["rachna", "start", "--accept"]).expect_err("--accept was removed");
+        let text = err.to_string();
+        assert!(text.contains("--accept"), "{text}");
+        assert!(
+            text.contains("does not take"),
+            "the error should say the flag is not taken: {text}"
+        );
     }
 
     #[test]
@@ -2035,17 +1247,7 @@ mod tests {
         );
         assert_eq!(
             command(&["rachna", "start"]),
-            Command::Start {
-                accept: false,
-                supervise: false
-            }
-        );
-        assert_eq!(
-            command(&["rachna", "start", "--accept"]),
-            Command::Start {
-                accept: true,
-                supervise: false
-            }
+            Command::Start { supervise: false }
         );
         assert_eq!(command(&["rachna", "stop"]), Command::Stop);
         assert_eq!(command(&["rachna", "status"]), Command::Status);
@@ -2130,15 +1332,13 @@ mod tests {
     }
 
     #[test]
-    fn a_target_containing_an_equals_is_not_split() {
-        // Only `--flag=value` splits. A target like `KEY=value` is a value.
+    fn a_value_containing_an_equals_is_not_split() {
+        // Only `--flag=value` splits. A value like `KEY=value` is one arg.
         assert_eq!(
-            command(&["rachna", "allow", "secret", "KEY=value"]),
-            Command::Edit(Edit::Allow {
-                category: Category::Secret,
-                targets: vec!["KEY=value".to_owned()],
-                access: None,
-            })
+            command(&["rachna", "init", "--template", "KEY=value"]),
+            Command::Init {
+                template: Some("KEY=value".to_owned())
+            }
         );
     }
 
@@ -2170,82 +1370,6 @@ mod tests {
 
     // ---- allow, the one with real arguments ------------------------------
 
-    #[test]
-    fn allow_takes_a_category_and_several_targets() {
-        // The denial report suggests `rachna allow network a b c` for several
-        // hosts at once (`00` §3.3), so one invocation must take them all —
-        // otherwise the suggested command would not work as printed.
-        assert_eq!(
-            command(&[
-                "rachna",
-                "allow",
-                "network",
-                "registry.npmjs.org:443",
-                "github.com:443"
-            ]),
-            Command::Edit(Edit::Allow {
-                category: Category::Network,
-                targets: vec![
-                    "registry.npmjs.org:443".to_owned(),
-                    "github.com:443".to_owned()
-                ],
-                access: None,
-            })
-        );
-    }
-
-    #[test]
-    fn allow_accepts_an_access_flag_in_any_position() {
-        // The report prints `rachna allow fs ~/.npmrc --read-only`, so a
-        // trailing flag must work; a user typing it first must work too.
-        for parts in [
-            vec!["rachna", "allow", "fs", "/w", "--read-only"],
-            vec!["rachna", "allow", "--read-only", "fs", "/w"],
-        ] {
-            assert_eq!(
-                command(&parts),
-                Command::Edit(Edit::Allow {
-                    category: Category::Filesystem,
-                    targets: vec!["/w".to_owned()],
-                    access: Some(Access::ReadOnly),
-                }),
-                "{parts:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn allow_refuses_both_access_flags() {
-        // A contradiction, not a widening: picking read-write would grant
-        // more than one of the two things asked for, and read-only less.
-        // Refusing makes the user say which.
-        assert_eq!(
-            parse(&["rachna", "allow", "fs", "/w", "--read-only", "--read-write"]),
-            Err(CliError::ConflictingFlags {
-                first: "--read-only",
-                second: "--read-write",
-            })
-        );
-    }
-
-    #[test]
-    fn allow_needs_a_category_and_a_target() {
-        assert!(matches!(
-            parse(&["rachna", "allow"]),
-            Err(CliError::MissingArgument {
-                command: "allow",
-                ..
-            })
-        ));
-        assert!(matches!(
-            parse(&["rachna", "allow", "network"]),
-            Err(CliError::MissingArgument {
-                command: "allow",
-                ..
-            })
-        ));
-    }
-
     // ---- refusals ---------------------------------------------------------
 
     #[test]
@@ -2267,30 +1391,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_flag_to_allow_is_refused_not_taken_as_a_target() {
-        // Mutation testing found the `starts_with("--")` guard untested:
-        // without it an unknown flag falls through to the target list, so
-        // `rachna allow network --recursive host` would GRANT a host named
-        // `--recursive` and silently ignore what the user meant.
-        assert!(matches!(
-            parse(&["rachna", "allow", "network", "--recursive", "a.test:443"]),
-            Err(CliError::UnexpectedFlag {
-                command: "allow",
-                ..
-            })
-        ));
-        // And a target that merely looks unusual is still a target.
-        assert_eq!(
-            command(&["rachna", "allow", "fs", "-weird-name"]),
-            Command::Edit(Edit::Allow {
-                category: Category::Filesystem,
-                targets: vec!["-weird-name".to_owned()],
-                access: None,
-            })
-        );
-    }
-
-    #[test]
     fn a_short_abbreviation_is_not_treated_as_a_command_typo() {
         // The same cutoff gap as render.rs: both bounds are needed, and
         // every earlier input agreed under either alone. `ini` is 1 edit
@@ -2302,9 +1402,12 @@ mod tests {
         // — and suggesting `set` to someone who typed `st` is a reasonable
         // correction rather than a guess, so the right answer changed with
         // the vocabulary. Recorded rather than quietly deleted: the rule is
-        // about distance and length, not about a fixed list of words, so a
-        // new verb legitimately changes which fragments are near-misses.
-        assert_eq!(nearest_command("st"), Some("set"));
+        // about distance and length, not about a fixed list of words. With
+        // the editing verbs removed, `st` (2 edits from `stop`? no — 3 from
+        // `start`, and 3*3 > 4) gets nothing, while `star` is 1 edit from
+        // `start` and lands.
+        assert_eq!(nearest_command("st"), None);
+        assert_eq!(nearest_command("star"), Some("start"));
         assert_eq!(nearest_command("au"), None, "2 edits on a 2-letter word");
         // Three-letter fragments: 3 edits against a 5-7 letter command. These
         // are what distinguish `d * 3 <= max_len` from `d + 3 <= max_len` —

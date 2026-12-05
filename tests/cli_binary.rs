@@ -31,11 +31,11 @@ fn every_verb_the_parser_accepts_appears_in_the_help() {
     assert_eq!(code, 0);
     for verb in [
         "init", "start", "stop", "suspend", "resume", "status", "build", "doctor", "config",
-        "audit", "explain", "allow",
+        "audit", "explain",
     ] {
         assert!(help.contains(verb), "`{verb}` is undocumented:\n{help}");
     }
-    for flag in ["--template", "--accept", "--narrow", "--ci", "--read-only"] {
+    for flag in ["--template", "--narrow", "--ci"] {
         assert!(help.contains(flag), "`{flag}` is undocumented:\n{help}");
     }
 }
@@ -433,27 +433,18 @@ fn every_start_prints_the_access_summary_even_when_approved() {
     )
     .expect("widen");
 
-    // First start: unapproved, so it refuses and names the commands.
+    // First start, piped: there is no keypress to wait for, so the gate
+    // accepts AFTER printing the summary — and says so. The summary is
+    // unconditional (`00` §3.10c: the grants are visible every time), and
+    // the auto-accept is announced rather than silent, so a pipeline's log
+    // shows what was permitted.
     let (first, code) = run(&["start"]);
-    assert_eq!(code, 77, "an unapproved start did not refuse:\n{first}");
+    assert_ne!(code, 77, "a piped start was refused by the gate:\n{first}");
     assert!(first.contains("/tmp"), "{first}");
-    // And it refuses for the RIGHT reason. Without this, a piped start that
-    // wrongly tried to read stdin would hit EOF, abort, and exit 77 by a
-    // different route — the same code, so the assertion above cannot tell
-    // the two apart. A mutant flipping that condition survived on exactly
-    // this ambiguity.
     assert!(
-        first.contains("not a terminal"),
-        "a piped start did not say why it could not ask:\n{first}"
+        first.contains("not a terminal — accepting"),
+        "a piped start did not announce the auto-accept:\n{first}"
     );
-    assert!(
-        !first.contains("not started"),
-        "a piped start read stdin instead of refusing outright:\n{first}"
-    );
-
-    // Approve (non-TTY, so the flag applies).
-    let (_, code) = run(&["start", "--accept"]);
-    assert_ne!(code, 77, "--accept did not record the approval");
 
     // THE ASSERTION. The second start must still say what it permits.
     let (second, _) = run(&["start"]);
@@ -538,10 +529,10 @@ fn start_returns_rather_than_blocking_forever() {
     };
     assert_eq!(run(&["init"]), 0, "init failed");
 
-    // `--accept` so the gate does not refuse first: the point is what
-    // happens AFTER approval, which is where the block was.
+    // No flag needed: piped (stdin null), so the gate auto-accepts. The
+    // point is what happens AFTER that, which is where the block was.
     let started = std::time::Instant::now();
-    let code = run(&["start", "--accept"]);
+    let code = run(&["start"]);
     let took = started.elapsed();
 
     assert!(
@@ -559,25 +550,17 @@ fn start_returns_rather_than_blocking_forever() {
 }
 
 #[test]
-fn accept_is_ignored_at_a_terminal_and_required_in_a_pipeline() {
-    // `00` §3.10c, in bold: **"`--accept` does nothing at a TTY, and that
-    // is deliberate. It is the CI path and only the CI path."** A flag that
-    // worked interactively would let a user accept a cloned config's
-    // permissions in the same breath as asking to start it — never seeing
-    // the summary — which is the one outcome that section exists to
-    // prevent.
+fn a_pipeline_auto_accepts_and_a_terminal_still_waits_for_the_keypress() {
+    // `00` §3.10c, updated: at a TTY the gate is a keypress and NOTHING
+    // else — there is no flag anymore, so no shortcut past it can exist.
+    // With no TTY (a pipeline or CI) there is no keypress to wait for, so
+    // `start` accepts after printing the summary and says so in the log.
+    // A cloned config's permissions can never be accepted in the same
+    // breath as asking to start it, because accepting requires either a
+    // human at a terminal or no terminal at all — never a flag.
     //
-    // **Nothing asserted this**, and I used `rachna start --accept` as my
-    // demo command throughout a session, presenting the forbidden shortcut
-    // as the normal way to use the tool. The enforcement was right; the
-    // habit was not, and an unasserted property is one nobody is told
-    // about when it breaks.
-    //
-    // BOTH halves are tested, and the TTY half needs a real pty: removing
-    // the `!context.interactive` guard left a pipe-only version of this
-    // test passing, because a pipe exercises the branch where the flag is
-    // SUPPOSED to work. A test that cannot fail when the property is
-    // removed is not testing it.
+    // BOTH halves are tested, and the TTY half needs a real pty, because a
+    // pipe exercises the auto-accept branch, not the keypress one.
     let dir = std::env::temp_dir().join(format!("rachna-accept-{}", std::process::id()));
     let home = dir.join("home");
     let _ = std::fs::remove_dir_all(&dir);
@@ -642,30 +625,28 @@ fn accept_is_ignored_at_a_terminal_and_required_in_a_pipeline() {
         return;
     }
 
-    // WITHOUT the flag, piped: refused, and it says which refusal this is
-    // rather than leaving a pipeline to guess.
+    // WITHOUT any flag, piped: no keypress exists to wait for, so the gate
+    // accepts AFTER printing the summary — and says so. The summary is
+    // still shown first: `00` §3.10c wants the grants visible every time,
+    // not only when they are accepted.
     let (text, code) = run(&["start"]);
-    assert_eq!(code, 77, "a piped start was not refused: {text}");
+    assert_ne!(code, 77, "a piped start was refused by the gate: {text}");
     assert!(
-        text.contains("not a terminal"),
-        "the refusal does not say why: {text}"
+        text.contains("not a terminal — accepting"),
+        "a piped start did not announce the auto-accept: {text}"
     );
-    assert!(
-        text.contains("--accept"),
-        "the refusal does not name the action a pipeline can take: {text}"
-    );
-    // And the summary is shown BEFORE the refusal: `00` §3.10c wants the
-    // grants visible every time, not only when they are accepted.
     assert!(text.contains("/tmp"), "the grants were not shown: {text}");
 
-    // WITH the flag, piped: the CI path, so it gets past the gate. It may
-    // still fail later for want of a guest image — what matters is that it
-    // is no longer the GATE refusing.
-    let (accepted, _) = run(&["start", "--accept"]);
-    assert!(
-        !accepted.contains("not a terminal"),
-        "--accept did not satisfy the gate in a pipeline: {accepted}"
+    // The `--accept` flag is GONE. "Is this CI?" has exactly one honest
+    // answer — stdin is not a terminal — so there is no flag to define,
+    // and a flag nobody can define precisely gets aliased into muscle
+    // memory. It is now a usage error that names the flag.
+    let (flagged, code) = run(&["start", "--accept"]);
+    assert_eq!(
+        code, 64,
+        "the removed --accept flag was not a usage error: {flagged}"
     );
+    assert!(flagged.contains("--accept"), "{flagged}");
 
     // AT A TERMINAL the flag must do nothing, and this is the half that
     // matters: `interactive` comes from `stdin().is_terminal()`, so only a
@@ -701,7 +682,7 @@ fn accept_is_ignored_at_a_terminal_and_required_in_a_pipeline() {
         .open(&slave_path)
         .expect("open the slave for writing");
     let mut child = Command::new(binary)
-        .args(["start", "--accept"])
+        .args(["start"])
         .current_dir(&dir)
         .env("HOME", &fresh_home)
         .stdin(std::process::Stdio::from(slave_in))
@@ -739,13 +720,12 @@ fn accept_is_ignored_at_a_terminal_and_required_in_a_pipeline() {
     );
     assert!(
         seen.contains("[a] accept"),
-        "`start --accept` at a TTY did not ask for the keypress, so the flag \
-         is a shortcut past the gate — `00` §3.10c forbids exactly this. \
-         Got:\n{seen}"
+        "`start` at a TTY did not ask for the keypress — the gate must never \
+         start on its own at a terminal (`00` §3.10c). Got:\n{seen}"
     );
     assert!(
         !seen.contains("started"),
-        "`start --accept` STARTED at a TTY with no keypress:\n{seen}"
+        "`start` STARTED at a TTY with no keypress:\n{seen}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

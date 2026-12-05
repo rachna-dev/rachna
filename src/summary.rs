@@ -39,7 +39,7 @@ use std::collections::BTreeSet;
 ///   secret    aws  <- credential access
 ///
 ///   this config has not run here before.
-///   review it, then:  rachna start --accept
+///   review it, then:  rachna start
 /// ```
 ///
 /// Built from an evaluated policy. Holds the axes as well as the grants
@@ -239,7 +239,6 @@ pub struct Reviewable {
 /// different environment.
 ///
 /// So a [`Selection`] is **never applied as policy**. It is turned into
-/// [`Selection::revocations`] — the `rachna revoke …` commands that remove
 /// the unwanted grants *from the file*. The grant set then changes, the
 /// fingerprint changes, and the new summary is what gets approved. §3.10c's
 /// own words: *"The grant set changed, so the fingerprint changed, so you are
@@ -368,30 +367,6 @@ impl Selection {
     #[must_use]
     pub fn is_accept_all(&self) -> bool {
         self.rejected.is_empty()
-    }
-
-    /// The `rachna revoke …` commands that make the file match this
-    /// selection.
-    ///
-    /// Empty for an accept-all, which is the point: approving everything
-    /// requires no edit, so there is nothing to run.
-    ///
-    /// The commands use the same vocabulary as `rachna.nix` and the CLI
-    /// (`fs`, not `files`), because `00` §3.10c requires one vocabulary
-    /// across the config file, the CLI, the audit store and this summary.
-    #[must_use]
-    pub fn revocations(&self) -> Vec<String> {
-        self.rejected
-            .iter()
-            .map(|item| {
-                // The rendered entry carries display detail a command must
-                // not: `~/.npmrc  read-only` and `aws  <- credential
-                // access`. The target is the first whitespace-delimited
-                // token, which is what the file and the CLI both name.
-                let target = item.entry.split_whitespace().next().unwrap_or(&item.entry);
-                format!("rachna revoke {} {target}", item.category.as_str())
-            })
-            .collect()
     }
 }
 
@@ -568,11 +543,12 @@ pub fn review_prompt(summary: &AccessSummary, reason: Reason, interactive: bool)
         // checks the parser ACCEPTS them, which is weaker than it reads.
         out.push_str("\n  to drop one:  edit rachna.nix, then start again\n");
     } else {
-        // Not a TTY. `00` §3.10c: "CI needs a flag … RACHNA_ACCEPT=1 or
-        // --accept in the pipeline." A pipeline blocked forever on a
-        // keypress nobody can send is worse than one that refuses, so the
-        // non-interactive path prints commands and prompts for nothing.
-        out.push_str("  accept everything:   rachna start --accept\n");
+        // Not a TTY: there is no keypress to wait for, so `start` accepts
+        // after printing the summary — this line says so rather than
+        // offering a flag. (There is no `--accept` anymore: "is this CI?"
+        // has exactly one honest answer — stdin is not a terminal — and a
+        // flag nobody can define precisely gets aliased into muscle memory.)
+        out.push_str("  no terminal — accepted automatically after this summary (CI/pipeline)\n");
         if summary.too_long_to_itemise() {
             out.push_str(&format!(
                 // NOT `rachna config inspect`: it parses and then exits 70
@@ -773,89 +749,8 @@ mod tests {
         let selection = realistic().select_all();
         assert!(selection.is_accept_all());
         assert!(selection.rejected().is_empty());
-        assert!(
-            selection.revocations().is_empty(),
-            "accept-all produced edits: {:?}",
-            selection.revocations()
-        );
+
         assert_eq!(selection.accepted().len(), realistic_grants().len());
-    }
-
-    #[test]
-    fn declining_one_grant_produces_the_edit_that_removes_it() {
-        // `00` §3.10c's worked example: "You do not want the credential. You
-        // delete that line — or run `rachna revoke secret aws`". The
-        // checkbox composes exactly that command rather than storing a
-        // subset, which is what keeps the file the only authority.
-        let summary = realistic();
-        let secret = summary
-            .reviewable()
-            .into_iter()
-            .find(|item| item.category == Category::Secret)
-            .expect("the fixture grants a secret");
-
-        let wanted: Vec<usize> = summary
-            .reviewable()
-            .iter()
-            .map(|item| item.number)
-            .filter(|number| *number != secret.number)
-            .collect();
-        let selection = summary.select(&wanted);
-
-        assert!(!selection.is_accept_all());
-        assert_eq!(selection.rejected().len(), 1);
-        assert_eq!(selection.rejected()[0].category, Category::Secret);
-        assert_eq!(selection.revocations(), vec!["rachna revoke secret aws"]);
-    }
-
-    #[test]
-    fn every_revocation_the_summary_offers_actually_parses() {
-        // The test that stops this being a nice-looking dead end. A command
-        // the parser rejects is worse than no command, because the user now
-        // believes they tried — the same defect as `enforcement.rs`'s
-        // invented `--verify-enforcement` flag, caught the same way.
-        //
-        // Declining EVERY grant, so each category's command is exercised.
-        let summary = realistic();
-        let selection = summary.select(&[]);
-        assert_eq!(selection.rejected().len(), realistic_grants().len());
-
-        let commands = selection.revocations();
-        assert_eq!(commands.len(), realistic_grants().len());
-        for command in &commands {
-            let argv: Vec<std::ffi::OsString> = command
-                .split_whitespace()
-                .map(std::ffi::OsString::from)
-                .collect();
-            let parsed = crate::cli::Invocation::from_argv(&argv);
-            assert!(
-                parsed.is_ok(),
-                "the summary offers `{command}`, which the parser rejects: {:?}",
-                parsed.err()
-            );
-        }
-    }
-
-    #[test]
-    fn a_revocation_names_the_target_without_display_detail() {
-        // `summary.rs` renders `~/.npmrc  read-only` and `aws  <- credential
-        // access` for humans. A command carrying that detail would not
-        // parse, and a command carrying the wrong token would revoke the
-        // wrong grant.
-        let summary = realistic();
-        let selection = summary.select(&[]);
-        for command in selection.revocations() {
-            assert!(
-                !command.contains("<-") && !command.contains("read-only"),
-                "a revocation carried display detail: {command}"
-            );
-            // Exactly four words: rachna, revoke, category, target.
-            assert_eq!(
-                command.split_whitespace().count(),
-                4,
-                "malformed revocation: {command}"
-            );
-        }
     }
 
     #[test]
@@ -884,7 +779,6 @@ mod tests {
             "a forbidden marker was offered as a grant: {:?}",
             sealed.reviewable()
         );
-        assert!(sealed.select_all().revocations().is_empty());
     }
 
     #[test]
@@ -1043,9 +937,10 @@ mod tests {
         // The gap this closes: "accept all, or choose: 1,2,3,4,6" told a
         // user NEITHER. `00` §3.3's rules apply to this prompt as to a
         // denial — a message naming no command is not actionable.
-        // Non-interactive: names the flag, because CI cannot press a key.
+        // Non-interactive: says it auto-accepts, because CI cannot press a
+        // key and no flag exists to press it for you.
         let piped = review_prompt(&realistic(), Reason::FirstRun, false);
-        assert!(piped.contains("rachna start --accept"), "{piped}");
+        assert!(piped.contains("no terminal"), "{piped}");
         // A way to drop one — and it must be one that WORKS. This asserted
         // `rachna revoke`, which parses and then exits 70 because the
         // comment-preserving editor is not built (`00` §5.3). Found by
@@ -1077,7 +972,7 @@ mod tests {
 
     #[test]
     fn every_command_the_prompt_offers_parses() {
-        // Same rule as the revocations: an offered command the CLI rejects
+        // Same rule as any offered command: one the CLI rejects
         // is worse than none. Placeholders in angle brackets are the one
         // exception — they are a form to fill in, not a command to run — so
         // they are substituted with a real target first.

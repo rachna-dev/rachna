@@ -59,24 +59,8 @@ fn run(command: Command) -> ExitCode {
             print!("{}", rachna::cli::help());
             ExitCode::from(OK)
         }
-        // The `rachna.nix`-editing verbs. Distinguished from the rest
-        // because they need NO backend — `00` §5.3's whole point is that they
-        // are a surgical edit to one file — so reporting "needs a backend"
-        // would name the wrong missing piece. What they wait on is the CST
-        // editor, which `00` §5.3 itself calls "a convenience, not
-        // load-bearing": the fallback is to print the snippet to paste, and
-        // that is what this message is a placeholder for.
-        Command::Edit(edit) => {
-            eprintln!(
-                "rachna: `{}` would edit rachna.nix, and the comment-preserving \
-                 editor is not built yet (00 §5.3). Until it is, add it to \
-                 rachna.nix by hand — `rachna config validate` will check it",
-                edit.verb()
-            );
-            ExitCode::from(UNIMPLEMENTED)
-        }
         Command::Init { .. } => commands::init(),
-        Command::Start { accept, supervise } => commands::start(accept, supervise),
+        Command::Start { supervise } => commands::start(supervise),
         Command::Stop => commands::stop(),
         Command::Suspend { name } => commands::suspend(name.as_deref()),
         Command::Resume { name } => commands::resume(name.as_deref()),
@@ -700,7 +684,7 @@ mod commands {
     }
 
     /// `rachna start`.
-    pub(crate) fn start(accept: bool, supervise: bool) -> ExitCode {
+    pub(crate) fn start(supervise: bool) -> ExitCode {
         let context = match context() {
             Ok(context) => context,
             Err(why) => {
@@ -762,19 +746,6 @@ mod commands {
             Err(error) => return report(&error),
         };
 
-        // `--accept` is the NON-TTY path and nothing else. `00` §3.10c:
-        // "at a terminal it is a keypress, not a command to retype" — a flag
-        // that worked interactively would let a user accept a cloned
-        // config's permissions in the same breath as asking to start it,
-        // which is the one thing this gate exists to prevent. So at a TTY
-        // the flag is ignored and `a` is the only way through.
-        if accept && !context.interactive {
-            let now = now_millis();
-            if let Err(error) = run::accept(&context, &policy, now) {
-                return report(&error);
-            }
-        }
-
         let approval = match run::approval_of(&context, &policy) {
             Ok(approval) => approval,
             Err(error) => return report(&error),
@@ -819,40 +790,28 @@ mod commands {
         print_env_names(&exec);
 
         if let Some(prompt) = &gate.prompt {
-            // `--accept` in CI covers the SNAPSHOT divergence too, not just
-            // an unapproved grant set. Without this a pipeline could never
-            // resume at all: `run::accept` records approval of the grant
-            // set, the resume gate also asks when a snapshot was taken
-            // under different grants, and no flag reached that — so
-            // `rachna resume --accept` refused with "not a terminal" on a
-            // policy it had just been told to accept.
-            if accept && !context.interactive {
-                print!("{}", gate.shown);
-                if let Some(why) = &gate.divergence {
-                    print!("{why}");
+            if !context.interactive {
+                // No terminal, so no keypress to wait for: a pipeline or CI
+                // run accepts AFTER the summary printed above (it is
+                // unconditional), and says that it did. At a terminal this
+                // branch is unreachable — the keypress is the only way
+                // through there (`00` §3.10c: no flag that works
+                // interactively), so a cloned repo's permissions can never
+                // be accepted in the same breath as starting it.
+                //
+                // This also covers the SNAPSHOT divergence on resume:
+                // `run::accept` records approval of the grant set, and the
+                // resume gate asks when a snapshot was taken under
+                // different grants — a non-TTY run answers both here.
+                println!(
+                    "  not a terminal — accepting (CI/pipeline); at a terminal this waits for `a`"
+                );
+                if let Err(error) = run::accept(&context, &policy, now_millis()) {
+                    return report(&error);
                 }
-                print_env_names(&exec);
-                println!("  accepted by --accept");
-                return launch_or_supervise(&context, &policy, &exec, supervise, true);
+                return launch_or_supervise(&context, &policy, &exec, supervise);
             }
             print!("{prompt}");
-            if !context.interactive {
-                // A pipeline cannot press a key. `00` §3.10c: CI needs the
-                // flag, and blocking forever on input nobody can send is
-                // worse than refusing.
-                //
-                // It SAYS which refusal this is. A mutant flipping this
-                // condition survived because a piped `start` then read
-                // stdin, hit EOF, aborted, and exited 77 — the same code by
-                // a different route, indistinguishable from the outside.
-                // The two cases also need different advice: a pipeline
-                // cannot press `a`, so telling it to is useless.
-                eprintln!(
-                    "rachna: not a terminal, so the summary cannot be \
-                     acknowledged here. Pass --accept in CI."
-                );
-                return ExitCode::from(REFUSED);
-            }
             match read_answer() {
                 Answer::AcceptAll => {
                     if let Err(error) = run::accept(&context, &policy, now_millis()) {
@@ -904,22 +863,20 @@ mod commands {
         // `--supervise` means "I am the held-open process"; a plain
         // `start` spawns one and returns. The gate above runs either way,
         // so a supervisor cannot be a way around it.
-        // `true`: the gate is behind us, by keypress or by flag.
-        launch_or_supervise(&context, &policy, &exec, supervise, true)
+        launch_or_supervise(&context, &policy, &exec, supervise)
     }
 
     /// Either holds the guest or spawns something that does.
     ///
     /// One function rather than the same three lines at each exit from the
-    /// gate: `start` leaves the gate by two paths now (a keypress and
-    /// `--accept` in CI), and duplicating the routing is how one of them
-    /// comes to skip the supervisor.
+    /// gate: `start` leaves the gate by two paths now (a keypress at a
+    /// terminal, auto-accept without one), and duplicating the routing is
+    /// how one of them comes to skip the supervisor.
     fn launch_or_supervise(
         context: &run::Context,
         policy: &rachna::decide::Policy,
         exec: &rachna::exec::ExecSpec,
         supervise: bool,
-        accepted: bool,
     ) -> ExitCode {
         // BUILT HERE, IN THE PARENT, BEFORE ANY FORK — so the fetch and
         // assembly logs stream to the user's terminal instead of landing
@@ -944,7 +901,7 @@ mod commands {
         // CLI — so the flag only matters on macOS.
         #[cfg(target_os = "macos")]
         if !supervise {
-            let code = spawn_supervisor(context, accepted);
+            let code = spawn_supervisor(context);
             // Boot-then-attach: at a terminal, `start` ends inside the guest
             // shell, not back at the host prompt.
             if code == ExitCode::from(OK) && context.interactive {
@@ -958,7 +915,7 @@ mod commands {
         // `_`-prefixed in the signature, because they ARE used on the
         // platform the function exists for.
         #[cfg(not(target_os = "macos"))]
-        let _ = (supervise, accepted);
+        let _ = supervise;
         launch_approved(context, policy, exec)
     }
 
@@ -1679,7 +1636,7 @@ mod commands {
     // cfg-gated too, so the function must be as well — otherwise the
     // Linux build fails on names that do not exist there.
     #[cfg(target_os = "macos")]
-    fn spawn_supervisor(context: &run::Context, accepted: bool) -> ExitCode {
+    fn spawn_supervisor(context: &run::Context) -> ExitCode {
         use rachna::supervise::{self, Role, Running, Supervised};
 
         let paths = context.paths();
@@ -1719,22 +1676,14 @@ mod commands {
             Err(_) => (std::process::Stdio::null(), std::process::Stdio::null()),
         };
 
-        // `--accept` IS FORWARDED. The supervisor runs the same gate (that
-        // is the point — a supervisor must not be a way around it), so
-        // without the flag it reached the resume gate with no way through
-        // and refused with "not a terminal" after the parent had already
-        // accepted. The guest then cold-booted instead of resuming, which
-        // looked like the restore path was never taken at all.
-        //
-        // Safe to forward: at this point the parent has either recorded a
-        // human's keypress or been given the flag itself, so the
-        // supervisor is re-checking a decision already made rather than
-        // making a new one.
+        // The supervisor runs the same gate (a supervisor must not be a way
+        // around it). Its stdin is null, so it takes the non-TTY path and
+        // re-accepts after printing the summary — re-checking a decision
+        // the parent already recorded, not making a new one. (The old
+        // `--accept` forwarding existed because the non-TTY path USED to
+        // refuse; it auto-accepts now.)
         let mut spawn = std::process::Command::new(&binary);
         spawn.arg("start").arg(SUPERVISE_FLAG);
-        if accepted {
-            spawn.arg("--accept");
-        }
         let child = spawn
             .current_dir(&context.project_dir)
             .stdin(std::process::Stdio::null())
