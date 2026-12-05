@@ -154,6 +154,36 @@ say "fetching busybox, e2fsprogs"
 BUSYBOX=$(nix build --no-link --print-out-paths \
   "$PINNED#legacyPackages.${NIX_SYSTEM}.pkgsStatic.busybox")
 
+# NIX ITSELF, in the guest: `environment.packages` are installed INSIDE the
+# VM at boot (see aarch64-init.sh), so no nix is ever needed on the host.
+# The guest's only network route is the enforcing CONNECT proxy, and the
+# default allowlist ships cache.nixos.org:443 — so the guest can fetch
+# packages from the binary cache and from NOTHING else (anything else is a
+# 403 from the host proxy). The pinned nixpkgs source is baked in at
+# /opt/nixpkgs, because a flake/channel fetch would go to github.com, which
+# the allowlist correctly refuses.
+say "fetching nix and the pinned nixpkgs source"
+NIXPKG=$(nix build --no-link --print-out-paths \
+  "$PINNED#legacyPackages.${NIX_SYSTEM}.nix" | grep -v -- '-man$' | grep -v -- '-doc$' | head -1)
+test -d "$NIXPKG" || { echo "no store path for nix" >&2; exit 1; }
+# The pinned nixpkgs as an unpacked source path. `fetchTarball` on the rev's
+# GitHub archive (the same pin `guest/flake.lock` records) — `#outPath` on
+# the flake ref is not a stable attribute across nix versions (measured:
+# "does not provide attribute … outPath" on 2.34).
+NIXPKGS_REV=$(echo "$PINNED" | sed -E 's|.*/([0-9a-f]{40}).*|\1|')
+test -n "$NIXPKGS_REV" && [ ${#NIXPKGS_REV} -eq 40 ] || { echo "could not read the nixpkgs rev from $PINNED" >&2; exit 1; }
+NIXPKGS_SRC=$(nix eval --impure --raw --expr \
+  "builtins.fetchTarball \"https://github.com/NixOS/nixpkgs/archive/$NIXPKGS_REV.tar.gz\"")
+test -d "$NIXPKGS_SRC" || { echo "no nixpkgs source at rev $NIXPKGS_REV" >&2; exit 1; }
+# CA bundle: without it TLS to cache.nixos.org fails and nix falls back to
+# building every package from source, which needs a build-users-group the
+# minimal guest does not have (measured: "the group 'nixbld' … does not
+# exist" right after a successful evaluation).
+CACERT=$(nix build --no-link --print-out-paths \
+  "$PINNED#legacyPackages.${NIX_SYSTEM}.cacert")
+CACERT_BUNDLE="$CACERT/etc/ssl/certs/ca-bundle.crt"
+test -f "$CACERT_BUNDLE" || { echo "no CA bundle in $CACERT" >&2; exit 1; }
+
 # THE PROJECT'S PACKAGES, each fetched for the guest's system.
 #
 # One loop over `$RACHNA_PACKAGES` instead of a named variable per package.
@@ -383,7 +413,7 @@ done
 if [ -n "$RACHNA_CLOSURE" ]; then
   say "including $(echo "$RACHNA_CLOSURE" | wc -w | tr -d ' ') project package(s)"
 fi
-CLOSURE_ROOTS="$PACKAGE_PATHS $GUEST_E2FS $GUEST_AGENT $RACHNA_CLOSURE"
+CLOSURE_ROOTS="$PACKAGE_PATHS $GUEST_E2FS $GUEST_AGENT $RACHNA_CLOSURE $NIXPKG $CACERT"
 # shellcheck disable=SC2086  # word splitting is the point: a LIST of roots
 say "copying closures ($(nix path-info -r $CLOSURE_ROOTS | wc -l | tr -d ' ') paths)"
 # shellcheck disable=SC2086  # as above
@@ -421,6 +451,30 @@ fi
 
 cp "$BUSYBOX/bin/busybox" "$ROOT/bin/busybox"
 chmod +w "$ROOT/bin/busybox"
+
+# nix's bin at a fixed path the init puts on PATH, and the pinned nixpkgs
+# at /opt/nixpkgs (NIX_PATH=nixpkgs=/opt/nixpkgs guest-side).
+mkdir -p "$ROOT/opt/nix/bin" "$ROOT/nix/var/nix/profiles" "$ROOT/nix/var/log/nix" "$ROOT/root"
+for exe in "$NIXPKG"/bin/*; do
+  [ -e "$exe" ] || continue
+  ln -sf "$exe" "$ROOT/opt/nix/bin/$(basename "$exe")"
+done
+cp -a "$NIXPKGS_SRC" "$ROOT/opt/nixpkgs"
+chmod -R u+w "$ROOT/opt/nixpkgs"
+
+# CA bundle at the conventional path, plus a system nix.conf: substitute
+# from cache.nixos.org with its public key trusted (we run as root, so the
+# system config's trusted keys apply), verify TLS with the baked bundle, and
+# build as root without the nixbld group if a substitute is ever missing.
+mkdir -p "$ROOT/etc/ssl/certs" "$ROOT/etc/nix"
+ln -sf "$CACERT_BUNDLE" "$ROOT/etc/ssl/certs/ca-certificates.crt"
+cat > "$ROOT/etc/nix/nix.conf" <<'NIXCONF'
+substituters = https://cache.nixos.org
+trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+ssl-cert-file = /etc/ssl/certs/ca-certificates.crt
+build-users-group =
+sandbox = false
+NIXCONF
 ( cd "$ROOT"
   # `mke2fs` included: the guest FORMATS its own state volume on first
   # use, because the host handing over a pre-formatted image would put the
@@ -720,7 +774,7 @@ mkdir -p "$OUT"
 # declaration meant the build needed 2 GiB of free disk to assemble ~700
 # MB of files. It failed on exactly that, twice.
 CONTENT_MB=$(du -sm "$ROOT" | cut -f1)
-IMAGE_MB=$(( CONTENT_MB + CONTENT_MB / 5 + 128 ))
+IMAGE_MB=$(( CONTENT_MB + CONTENT_MB / 2 + 256 ))
 say "root image: ${CONTENT_MB}MB of content -> ${IMAGE_MB}MB image"
 # BUILT AT ITS DESTINATION, not built in $WORK and copied. The copy
 # needed the image's size TWICE — 1.2 GB of free disk for a 615 MB
@@ -735,7 +789,10 @@ python3 -c "
 f = open('$OUT/root.img', 'wb')
 f.truncate($IMAGE_MB * 1024 * 1024)
 f.close()"
-"$E2FS/bin/mke2fs" -t ext4 -d "$ROOT" -F -L rachna-root -q "$OUT/root.img"
+ # `-i 2048`: one inode per 2 KiB. The baked nixpkgs source is ~200k small
+# files, and the default ratio (one per 16 KiB) runs out of inodes before
+# the bytes do (measured: "Could not allocate inode … while making dir").
+"$E2FS/bin/mke2fs" -t ext4 -i 2048 -d "$ROOT" -F -L rachna-root -q "$OUT/root.img"
 
 # Installed as `Image` whatever the source was called: the host code
 # looks for one name, and which kernel format it is is the guest's

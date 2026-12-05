@@ -245,7 +245,10 @@ fn the_guest_can_read_a_file_the_host_just_wrote() {
             root: private_root(&root, &dir),
             state: state_volume(&dir),
         },
-        false,
+        &rachna::boot::Boot {
+            proxy: false,
+            packages: &[],
+        },
     );
     // The console must land where this test reads it, and `launch_for`
     // puts it under the project's runtime directory.

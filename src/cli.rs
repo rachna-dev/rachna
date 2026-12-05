@@ -108,16 +108,7 @@ pub enum Command {
     Snapshots,
     /// `rachna status`
     Status,
-    /// `rachna build`
     ///
-    /// Builds this project's guest image on the HOST, because the guest
-    /// cannot: `26` §6b measured `devenv shell` failing inside the real
-    /// guest at its first step, since `substituters = mkForce []` means
-    /// it has nothing to fetch from. `start` does this automatically when
-    /// the config declares packages and no image carries them yet; the
-    /// explicit verb exists to pay the (fetch-only, several-hundred-MB on
-    /// a cold cache) cost up front — in CI, or before you sit down.
-    Build,
     /// `rachna exec <command>`
     ///
     /// Run a command inside the RUNNING environment (`00` §5.1's escape
@@ -168,7 +159,6 @@ impl Command {
             | Self::Resume { .. }
             | Self::Snapshots
             | Self::Status
-            | Self::Build
             | Self::Exec { .. }
             | Self::Run { .. }
             | Self::Version
@@ -195,7 +185,6 @@ impl Command {
             Self::Resume { .. } => "resume",
             Self::Snapshots => "snapshots",
             Self::Status => "status",
-            Self::Build => "build",
             Self::Exec { .. } => "exec",
             Self::Run { .. } => "run",
             Self::Doctor => "doctor",
@@ -500,7 +489,6 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         "resume" => parse_named("resume", rest),
         "snapshots" => expect_no_args("snapshots", rest, Command::Snapshots),
         "status" => expect_no_args("status", rest, Command::Status),
-        "build" => expect_no_args("build", rest, Command::Build),
         "exec" => parse_exec(rest),
         "run" => parse_run(rest),
         "doctor" => expect_no_args("doctor", rest, Command::Doctor),
@@ -747,7 +735,6 @@ ENVIRONMENT
   resume [name]             bring a suspended environment back
   snapshots                 what is parked, and what can be resumed
   status                    what is running, and what it is allowed
-  build                     fetch this project's packages, host-side
   exec <command>            run a command in the RUNNING environment
   run <name>                run a declared entrypoints.<name> in it
   doctor                    check this host, and verify enforcement
@@ -1066,9 +1053,7 @@ mod tests {
             (Command::Status, false),
             (Command::Version, false),
             (Command::Help, false),
-            // `build` is dispatched and works (main.rs) — `start` calls the
             // same path when packages are declared and no image is built.
-            (Command::Build, false),
             (
                 Command::Exec {
                     command: "true".to_owned(),

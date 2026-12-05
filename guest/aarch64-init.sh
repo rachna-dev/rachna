@@ -19,16 +19,11 @@
 # DIRECTORY. A guest whose PATH starts with `.` runs whatever happens to
 # be in the directory it was invoked from, in a tool whose whole point is
 # controlling what the guest can reach.
-PATH=/bin:/sbin
-# `/opt/packages/bin`, which the image build merged from however many
-# packages were declared. A fixed path rather than a substituted store
-# path, because there is no longer ONE store path to substitute — a Mac
-# cannot build a Linux `buildEnv`, so the host fetches each package and the
-# image build links them together.
+PATH=/bin:/sbin:/opt/nix/bin
+# `/opt/packages/bin` still wins when present (a demo image built with
+# RACHNA_PACKAGES=… bakes packages in), but the normal path is
+# `environment.packages`, installed BELOW by the guest's own nix at boot.
 closure="/opt/packages"
-# The literal is checked too: a build that did not substitute leaves the
-# placeholder, and `/@CLOSURE@/bin` would silently be a missing directory
-# rather than an error.
 [ -d "$closure/bin" ] && PATH="$closure/bin:$PATH"
 export PATH
 mount -t proc proc /proc
@@ -429,10 +424,55 @@ if [ -c /dev/vsock ]; then
     export RACHNA_FORWARD_PORTS
     echo "RACHNA-FORWARD: $RACHNA_FORWARD_PORTS"
   fi
+# Env from the kernel cmdline, exported BEFORE the agent spawns so the agent
+# and every shell/exec it starts inherit them: the enforcing proxy URL (in
+# proxy mode the guest has no NIC; `rachna.https_proxy=` points HTTPS_PROXY at
+# the loopback bridge) and NIX_PATH at the baked nixpkgs.
+packages=$(sed -n 's/.*rachna\.packages=\([^ ]*\).*/\1/p' /proc/cmdline)
+proxy=$(sed -n 's/.*rachna\.https_proxy=\([^ ]*\).*/\1/p' /proc/cmdline)
+if [ -n "$proxy" ]; then
+  export HTTPS_PROXY="$proxy" https_proxy="$proxy"
+  export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
+  echo "RACHNA-PROXY: $proxy"
+fi
+[ -d /opt/nixpkgs ] && export NIX_PATH="nixpkgs=/opt/nixpkgs"
+# TLS for nix (and any other tool) against the baked CA bundle — without it
+# cache.nixos.org's certificate does not verify and installs fall back to
+# source builds, which the minimal guest cannot do.
+[ -f /etc/ssl/certs/ca-certificates.crt ] && \
+  export NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+         SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+
   @GUEST_AGENT@ all >/data/guest-agent.log 2>&1 &
   echo "RACHNA-AGENT-PID: $!"
 else
   echo "RACHNA-AGENT-ABSENT: /dev/vsock missing — exec and the interactive shell will not connect"
+fi
+
+# THE PROJECT'S PACKAGES, installed HERE by the guest's own nix — the host
+# never needs nix. They ride the kernel cmdline as `rachna.packages=a,b,c`
+# (the only channel that reaches the guest before anything is mounted), and
+# are installed with `-f /opt/nixpkgs` directly — no channel lookup, which
+# measured as "attribute 'nixpkgs' … not found" when NIX_PATH did not
+# propagate. Network goes through the enforcing proxy, so nix can fetch
+# from cache.nixos.org (the default allowlist entry) and gets a 403 for
+# anything else.
+if [ -n "$packages" ]; then
+  echo "RACHNA-PACKAGES: $packages"
+  oldifs="$IFS"; IFS=','
+  for pkg in $packages; do
+    [ -n "$pkg" ] || continue
+    echo "installing nixpkgs.$pkg …"
+    if nix-env -f /opt/nixpkgs -iA "$pkg" >>/data/nix-install.log 2>&1; then
+      echo "RACHNA-PACKAGE-OK: $pkg"
+    else
+      echo "RACHNA-PACKAGE-FAILED: $pkg (see /data/nix-install.log)"
+    fi
+  done
+  IFS="$oldifs"
+  # The default profile's bin goes on PATH so installed tools run directly.
+  [ -d /nix/var/nix/profiles/default/bin ] && PATH="/nix/var/nix/profiles/default/bin:$PATH"
+  export PATH
 fi
 
 entrypoint=""

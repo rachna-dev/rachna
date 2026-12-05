@@ -98,6 +98,20 @@ fn main() -> ExitCode {
             // uses it, and start the loopback bridge to the host's
             // enforcing proxy. The HOST decides what is allowed; this
             // bridge only relays.
+            // The baked nixpkgs source, so `nix-env -f`-free invocations
+            // (`nix-env -iA nixpkgs.hello`) resolve in every shell the agent
+            // starts. Set only when the image actually carries it.
+            if std::path::Path::new("/opt/nixpkgs").is_dir() {
+                // SAFETY: before any exec'd child exists, as above.
+                unsafe { std::env::set_var("NIX_PATH", "nixpkgs=/opt/nixpkgs") };
+            }
+            if std::path::Path::new("/etc/ssl/certs/ca-certificates.crt").is_file() {
+                // SAFETY: as above. TLS root for every tool the agent execs.
+                unsafe {
+                    std::env::set_var("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt");
+                    std::env::set_var("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt");
+                }
+            }
             if let Some(url) = proxy_param(&read_cmdline()) {
                 // SAFETY: set before any exec'd child exists; the threads
                 // above read their config from already-parsed values, and
@@ -396,6 +410,10 @@ fn serve_shell_connection(conn_fd: RawFd) -> i32 {
             let _ = std::env::set_current_dir("/workspace");
         }
         std::env::set_var("TERM", "xterm");
+        // Same per-command PATH rule as exec: the nix profile bin appears
+        // only once boot-time installs have run, which is after this shell
+        // may have started.
+        std::env::set_var("PATH", rachna::agent::guest_path());
         // SAFETY: execv replaces the child; the argv strings outlive the
         // call because execv copies them into the new image on success and
         // we _exit on failure.

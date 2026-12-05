@@ -28,40 +28,12 @@ VERSION="${RACHNA_VERSION:-latest}"
 PREFIX="${RACHNA_PREFIX:-$HOME/.local/bin}"
 GUEST_VERSION="26.11-3181085"
 
-# WHICH GUEST: the stand-in by default, the real NixOS one on request.
-#
-# Two images are published per architecture and they are genuinely
-# different things:
-#
-#   rachna-guest-…       a busybox root assembled by substitution. ~143 MB.
-#                        What `rachna start` has been booting and the only
-#                        one proven on real hardware. It runs a fixed demo
-#                        (a Node app on Postgres) rather than a declared
-#                        service set.
-#
-#   rachna-real-guest-…       `guest/guest.nix` built for real, squashfs
-#                             root (the Cloud Hypervisor shape). A NixOS
-#                             system with systemd and declared services.
-#
-#   rachna-real-guest-ext4-…  the SAME guest as a bare ext4 disk, which is
-#                             the only root shape Virtualization.framework
-#                             attaches on macOS — measured: the squashfs
-#                             root.img is rejected with "the storage device
-#                             attachment is invalid". This is the one to
-#                             use on a Mac: `RACHNA_GUEST=real-ext4`.
-#
-# So the default stays the proven one. `RACHNA_GUEST=real*` opts in, because
-# the alternative — shipping an unbooted image as the default — is how a
-# user's first `rachna start` becomes the thing that discovers it does not
-# work.
-GUEST_KIND="${RACHNA_GUEST:-standin}"
-case "$GUEST_KIND" in
-  standin)    GUEST_ARCHIVE_PREFIX="rachna-guest" ;;
-  real)       GUEST_ARCHIVE_PREFIX="rachna-real-guest" ;;
-  real-ext4)  GUEST_ARCHIVE_PREFIX="rachna-real-guest-ext4" ;;
-  *) printf '\nrachna: RACHNA_GUEST must be standin, real or real-ext4, got %s\n' \
-       "$GUEST_KIND" >&2; exit 1 ;;
-esac
+# WHICH GUEST: there is exactly one now — the default image, which has nix
+# baked in (packages declared in rachna.nix are installed INSIDE the guest at
+# boot through the enforcing proxy, so no nix is needed on this machine).
+# The old `RACHNA_GUEST=real*` variants are no longer published.
+GUEST_KIND="standin"
+GUEST_ARCHIVE_PREFIX="rachna-guest"
 
 say() { printf '\n▸ %s\n' "$*"; }
 die() { printf '\nrachna: %s\n' "$*" >&2; exit 1; }
@@ -176,20 +148,7 @@ guest_dir="$HOME/.rachna/guests/$GUEST_VERSION-$arch"
 if [ -f "$guest_dir/root.img" ]; then
   say "guest image already present"
 else
-  case "$GUEST_KIND" in
-    real)
-      say "downloading the REAL NixOS guest image (~637 MB, squashfs root)"
-      # shellcheck disable=SC2016  # literal backticks, naming a variable
-      printf '  on a Mac use `RACHNA_GUEST=real-ext4` — VZ attaches raw block\n'
-      printf '  devices only, and rejects the squashfs root.\n'
-      ;;
-    real-ext4)
-      say "downloading the REAL NixOS guest image for VZ (ext4 root, larger)"
-      ;;
-    *)
-      say "downloading the guest image (~143 MB)"
-      ;;
-  esac
+  say "downloading the guest image (one image, nix included)"
   # The VERSIONED name, matching what `guest.yml` publishes. An unversioned
   # one would hand this binary whatever image the latest release carries —
   # and the binary only looks in `guests/$GUEST_VERSION-$arch`, so a newer

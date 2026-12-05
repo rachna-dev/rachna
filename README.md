@@ -57,11 +57,11 @@ as asking to start it.
 | macOS, Apple Silicon | Virtualization.framework — working |
 | Linux | Cloud Hypervisor — in progress |
 
-Early days, honestly stated: the CLI and the macOS backend work end to end.
-The default guest is a busybox stand-in; the real NixOS guest
-(`guest/guest.nix`) boots on Apple Silicon too via `RACHNA_GUEST=real-ext4`
-(see below), and the Linux/Cloud Hypervisor launch path is not built yet —
-Linux binaries publish, but `rachna start` on Linux exits 70 (unimplemented)
+Early days, honestly stated: the CLI and the macOS backend work end to end,
+with **no nix required on your Mac** — `rachna.nix` is parsed natively and the
+guest image ships with nix inside it, so declared packages install in the VM
+at boot. The Linux/Cloud Hypervisor launch path is not built yet — Linux
+binaries publish, but `rachna start` on Linux exits 70 (unimplemented)
 rather than pretending.
 
 ## Install
@@ -76,19 +76,15 @@ Fetches the binary and the Linux guest image for your machine, verifies both
 against published checksums, and puts `rachna` in `~/.local/bin`. No Nix
 needed. Pin a version with `RACHNA_VERSION=v0.1.0`; the default is `latest`.
 
-Two guest images are published per architecture, and they are different
-things:
-
-| | size | what it is |
-|---|---|---|
-| default | ~143 MB | A busybox root. Proven on real hardware, and what `rachna start` boots today. Runs a fixed demo rather than a declared service set. |
-| `RACHNA_GUEST=real` | ~637 MB | `guest/guest.nix` built for real, squashfs root — a NixOS system with systemd and `devenv` in the image. For the Linux/Cloud Hypervisor path: VZ on macOS cannot attach a squashfs (measured: `the storage device attachment is invalid`). |
-| `RACHNA_GUEST=real-ext4` | larger | The same NixOS guest as a bare ext4 disk — the only root shape VZ attaches on a Mac. **Booted on real Apple Silicon: kernel, initrd, ext4 root, systemd activation, the rachna agent and `rachna exec` all pass** (measured: `Linux rachna 6.18.54 … aarch64`, `devenv`/`nix`/`direnv` on PATH). The agent prints the `RACHNA-READY` console marker once its vsock listeners are bound, so `rachna start` reports `started` as soon as exec/shell are actually servable. |
-
-The real guest is the one Rachna is designed around; it stays opt-in because
-it is ~4× the stand-in's size, not because it is unproven — booting an
-unbooted image as the default would make a user's first `rachna start` the
-thing that discovers it does not work.
+**One** guest image is published per architecture — a small compressed
+archive with busybox, the rachna agent, and **nix plus the pinned nixpkgs
+baked in**. `nix` works inside the VM out of the box: its only network route
+is the enforcing CONNECT proxy, and the default `network.allow` ships
+`cache.nixos.org:443`, so `nix-env -iA nixpkgs.<anything>` fetches from the
+binary cache and gets a 403 for every other host. (The heavier NixOS guest
+(`guest/guest.nix`, systemd + devenv) exists in the repo and booted on real
+Apple Silicon during development, but is not published while it is being
+reworked.)
 
 Downloading the binary in a **browser** instead will get you a macOS malware
 dialog — `rachna` links Virtualization.framework, which Gatekeeper
@@ -172,12 +168,11 @@ file. `source = "~/.gitconfig"` is refused rather than silently widened to
 looks) instead.
 
 Every field is optional. An empty `rachna.nix` is valid and gives you the base
-guest — busybox plus the rachna agent, fetched prebuilt (measured live: the
-published stand-in has no `devenv` on PATH). Anything else comes from
-`environment.packages = [ "devenv" "ripgrep" … ]`, fetched host-side into the
-project's own image; `devenv` is also baked into the real NixOS guest
-(`RACHNA_GUEST=real-ext4`, booted on Apple Silicon; `real` is the squashfs
-shape for the Linux/Cloud Hypervisor path).
+guest. `environment.packages = [ "devenv" "ripgrep" … ]` takes any nixpkgs
+attribute name, checked by nix itself against the pinned revision; the guest
+installs them at boot with its own `nix-env` (through the proxy — only
+allowlisted hosts answer), into its per-project disk, so the tools are on
+PATH from the first `start`.
 
 `environment.packages` takes **any nixpkgs attribute name**, and Rachna does not
 check the list: Nix does, against the pinned revision, and it gives a better
@@ -258,12 +253,12 @@ Everything `rachna --help` lists, grouped, with what works today:
 | Command | What it does |
 |---|---|
 | `rachna init` | write a starter `rachna.nix` — `tier = "allowlist"` with only `network.allow = [ "cache.nixos.org:443" ]` active, so `nix` can fetch packages out of the box. Enforced **rootlessly** on macOS via the CONNECT proxy (see *Network enforcement*) |
-| `rachna start` | print the grants every time, then boot the VM **if not already running** and at a terminal drop you into the guest shell. At a terminal the gate waits for `a`; with **no TTY** (CI/pipeline) it accepts automatically after printing the summary, and says so. **Builds the project's image first** when `environment.packages` is declared and no image carries them yet — the fetch/build logs stream on your terminal |
+| `rachna start` | print the grants every time, then boot the VM **if not already running** and at a terminal drop you into the guest shell. At a terminal the gate waits for `a`; with **no TTY** (CI/pipeline) it accepts automatically after printing the summary, and says so. Declared `environment.packages` install inside the guest at boot |
 | `rachna stop` | graceful shutdown (guest init unmounts + syncs), then discard state |
 | `rachna suspend [name]` / `rachna resume [name]` | write the guest's memory to disk and stop / bring it back |
 | `rachna snapshots` | what is parked, and which can be resumed |
 | `rachna status` | running / suspended / stopped, and what each is allowed |
-| `rachna build` | build this project's guest image host-side from `environment.packages`, ahead of time (CI, or before you sit down). `start` does this automatically when needed — first start fetches, later starts are instant. Works from an installed binary too (builder script embedded; guest agent is the published prebuilt one from `~/.rachna/libexec/`) |
+| — | there is no `build` verb: `environment.packages` install inside the guest at `start`, via the guest's own nix. Nothing is built on the host, ever |
 | `rachna exec <cmd>` | run a command in the **running** VM; stdout/stderr stream to your terminal, exit code propagates |
 | `rachna run <name>` | run a declared `entrypoints.<name>` command **in the running VM** (e.g. `entrypoints = { dev = "npm run dev"; }` → `rachna run dev`); streams output, propagates the exit code, refuses with exit 77 when nothing is running |
 
@@ -321,7 +316,7 @@ stdio streamed, exit code propagated.
 
 | Scenario | Behavior |
 |---|---|
-| `start`, nothing running, at a terminal | gate → `a` → **build the project image first if `environment.packages` is declared and not built yet, with the fetch/assembly logs streaming on your terminal** → boot → you are **in the guest shell** |
+| `start`, nothing running, at a terminal | gate → `a` → boot (the guest installs any declared `environment.packages` itself via nix, logging to the console) → you are **in the guest shell** |
 | `start`, nothing running, in CI (no TTY) | gate → prints the summary, then **auto-accepts** (announced: `not a terminal — accepting`) → boot → returns when the guest prints its ready marker. At a terminal there is no flag that skips the keypress |
 | `start`, VM already running | prints `already running`, attaches another shell to the **same** VM |
 | you type `exit` in the guest shell | back at your host prompt; **the VM keeps running** |

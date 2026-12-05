@@ -195,132 +195,6 @@ jobs:
   # It also UPLOADS what it built. The old version ran `nix build` twice
   # and threw the result away, so a green run shipped nothing — proving the
   # build works is not the same as producing an image a user can download.
-  real-guest:
-    name: the real NixOS guest · ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # NATIVE RUNNERS, unlike the stand-in's matrix above. The
-          # stand-in is pure substitution so any host can assemble it;
-          # this one BUILDS ~240 derivations for the guest's architecture,
-          # and nix refuses a foreign-platform derivation even when the
-          # work is writing a text file. So each arch builds on its own.
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-          - arch: x86_64
-            runner: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v27
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-            accept-flake-config = true
-
-      # More aggressive than the stand-in's: that one fetches a 615 MB
-      # image, this one builds a system whose closure measured 758 MB of
-      # downloads for 2.3 GiB unpacked, plus a squashfs of the result and
-      # the work tree to make it.
-      - name: reclaim disk
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/boost /opt/hostedtoolcache || true
-          df -h / | tail -1
-
-      # ONE build, its path captured. `--print-out-paths` with `--no-link`
-      # gives the store path without writing a `result` symlink into the
-      # checkout.
-      - name: build the real guest
-        run: |
-          out=$(nix build --no-link --print-out-paths \
-            "./guest#packages.${{ matrix.arch }}-linux.vz-image")
-          test -n "$out" || { echo "nix build printed no path" >&2; exit 1; }
-          echo "GUEST_OUT=$out" >> "$GITHUB_ENV"
-          ls -la "$out"
-
-      # The VZ variant of the same guest: an ext4 root instead of a
-      # squashfs one, because Virtualization.framework attaches ONLY raw
-      # block devices (measured: the squashfs root.img is rejected with
-      # "the storage device attachment is invalid"). Same closure, so the
-      # second build reuses everything the first one put in /nix/store —
-      # what it adds is the disk image itself.
-      - name: build the VZ ext4 guest
-        run: |
-          out=$(nix build --no-link --print-out-paths \
-            "./guest#packages.${{ matrix.arch }}-linux.vz-image-ext4")
-          test -n "$out" || { echo "nix build printed no path" >&2; exit 1; }
-          echo "GUEST_EXT4_OUT=$out" >> "$GITHUB_ENV"
-          ls -la "$out"
-          df -h / | tail -1
-
-      # The derivation already asserts non-empty files and the kernel
-      # magic, so this checks the ARTEFACT SHAPE: the three names
-      # `Image::find` requires, present and non-empty in one directory.
-      # A job that uploads an incomplete image is worse than one that
-      # fails.
-      - name: check what was produced
-        run: |
-          for f in Image initramfs.gz root.img; do
-            test -s "$GUEST_OUT/$f" \
-              || { echo "$f is missing or empty" >&2; exit 1; }
-            test -s "$GUEST_EXT4_OUT/$f" \
-              || { echo "ext4: $f is missing or empty" >&2; exit 1; }
-          done
-          file -b "$GUEST_OUT/Image"
-          file -b "$GUEST_EXT4_OUT/root.img"
-          du -h "$GUEST_OUT"/* "$GUEST_EXT4_OUT"/* | sort -h
-
-      # Named `rachna-real-guest-…` so it cannot be confused with the
-      # stand-in's archive, which carries the same version and arch. Both
-      # are published while the real one is being proven on real hardware;
-      # the stand-in goes away once it is.
-      - name: package
-        run: |
-          version=$(grep -oE '^GUEST_VERSION="\$\{GUEST_VERSION:-[^}]+\}"' \
-            ci/build-guest.sh | sed -E 's/.*:-([^}]+)\}.*/\1/')
-          test -n "$version" || { echo "could not read GUEST_VERSION" >&2; exit 1; }
-          name="rachna-real-guest-$version-${{ matrix.arch }}.tar.gz"
-          # Dereferenced: the store output holds a `system` SYMLINK into
-          # /nix/store, and a tar of that link is useless on a machine
-          # with no such store. `-h` also makes the archive self-contained
-          # rather than silently arch-specific.
-          install -d pack
-          cp -L "$GUEST_OUT"/Image "$GUEST_OUT"/initramfs.gz \
-            "$GUEST_OUT"/root.img "$GUEST_OUT"/cmdline pack/
-          ( cd pack && sha256sum Image initramfs.gz root.img cmdline \
-              > SHA256SUMS && cat SHA256SUMS )
-          tar -C pack -czf "$name" \
-            Image initramfs.gz root.img cmdline SHA256SUMS
-          ls -la "$name"
-          shasum -a 256 "$name" > "$name.sha256"
-          echo "REAL_ARCHIVE=$name" >> "$GITHUB_ENV"
-
-          # The ext4 variant under its own prefix, so `RACHNA_GUEST=real-ext4`
-          # in install.sh can pick it without guessing at glob order.
-          ext4_name="rachna-real-guest-ext4-$version-${{ matrix.arch }}.tar.gz"
-          install -d pack-ext4
-          cp -L "$GUEST_EXT4_OUT"/Image "$GUEST_EXT4_OUT"/initramfs.gz \
-            "$GUEST_EXT4_OUT"/root.img "$GUEST_EXT4_OUT"/cmdline pack-ext4/
-          ( cd pack-ext4 && sha256sum Image initramfs.gz root.img cmdline \
-              > SHA256SUMS && cat SHA256SUMS )
-          tar -C pack-ext4 -czf "$ext4_name" \
-            Image initramfs.gz root.img cmdline SHA256SUMS
-          ls -la "$ext4_name"
-          shasum -a 256 "$ext4_name" > "$ext4_name.sha256"
-          echo "REAL_EXT4_ARCHIVE=$ext4_name" >> "$GITHUB_ENV"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rachna-real-guest-${{ matrix.arch }}
-          path: |
-            ${{ env.REAL_ARCHIVE }}
-            ${{ env.REAL_ARCHIVE }}.sha256
-            ${{ env.REAL_EXT4_ARCHIVE }}
-            ${{ env.REAL_EXT4_ARCHIVE }}.sha256
-          retention-days: 14
-
   release:
     name: publish the release
     # The release and guest workflows BOTH publish to the same tag's
@@ -331,11 +205,9 @@ jobs:
     concurrency:
       group: publish-${{ github.ref }}
       cancel-in-progress: false
-    # BOTH builds, so a release carries the real guest as well as the
-    # stand-in. With `needs: build` alone a tag could publish while the
-    # real-guest job was still running, and the release would be missing
-    # exactly the image it is meant to start shipping.
-    needs: [build, real-guest]
+    # The ONE guest image (the stand-in, now with nix baked in) is all a
+    # release carries; the unbooted NixOS variants are no longer published.
+    needs: [build]
     # A tag or an explicit request only. A push to `main` that touches the
     # guest should BUILD the image — that is the regression check — without
     # creating a release for it.
@@ -344,9 +216,6 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Both patterns. `rachna-guest-*` would not match
-      # `rachna-real-guest-*`, so the real images would be built, uploaded
-      # as workflow artefacts, and then silently left out of the release.
       - uses: actions/download-artifact@v4
         with:
           pattern: rachna-*guest-*
@@ -367,10 +236,6 @@ jobs:
             rachna-guest-*.tar.gz
             rachna-guest-*.tar.gz.sha256
             rachna-guest-agent-*
-            rachna-real-guest-*.tar.gz
-            rachna-real-guest-*.tar.gz.sha256
-            rachna-real-guest-ext4-*.tar.gz
-            rachna-real-guest-ext4-*.tar.gz.sha256
           body: |
             Guest images for Rachna.
 

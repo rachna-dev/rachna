@@ -337,25 +337,6 @@ pub fn guest_dir(rachna_root: &Path, guest_version: &str, arch: &str) -> PathBuf
 /// second one's first `rachna start` is a cache hit. Keying by project id
 /// would build the same image once per project, which for a team sharing a
 /// stack is the cost this exists to avoid. `ExecSpec::closure_key` is the
-/// key, and it deliberately excludes environment variables and entrypoints
-/// — those are read at run time, so changing `NODE_ENV` must not invalidate
-/// a built image.
-///
-/// The guest version stays in the path because a project image is still
-/// built against one base guest: an upgrade must not reuse an image whose
-/// packages were resolved against the old one.
-#[must_use]
-pub fn project_guest_dir(
-    rachna_root: &Path,
-    guest_version: &str,
-    arch: &str,
-    closure_key: &str,
-) -> PathBuf {
-    rachna_root
-        .join("guests")
-        .join(format!("{guest_version}-{arch}-{closure_key}"))
-}
-
 /// The default Rachna root for a given home directory.
 ///
 /// Takes `home` rather than reading `$HOME` — same reason as
@@ -418,23 +399,6 @@ mod tests {
     }
 
     #[test]
-    fn a_project_image_directory_is_the_base_one_plus_its_key() {
-        let root = Path::new("/r");
-        let base = guest_dir(root, "26.11-abc", "aarch64");
-        let project = project_guest_dir(root, "26.11-abc", "aarch64", "deadbeef12345678");
-        assert_eq!(base, Path::new("/r/guests/26.11-abc-aarch64"));
-        assert_eq!(
-            project,
-            Path::new("/r/guests/26.11-abc-aarch64-deadbeef12345678")
-        );
-        // THE INVARIANT: never the same directory. `08` §4.1.1 calls the
-        // base directory the only shared thing, so writing a project's
-        // packages into it would make every other project boot with them.
-        assert_ne!(base, project);
-        assert!(project.starts_with(base.parent().unwrap()));
-    }
-
-    #[test]
     fn the_shell_build_script_names_the_same_directory() {
         // `ci/build-guest.sh` composes this path itself, as
         // `$GUEST_VERSION-$ARCH-$RACHNA_CLOSURE_KEY`, because it runs
@@ -453,18 +417,6 @@ mod tests {
         assert!(
             script.contains("guests/$GUEST_VERSION-$ARCH}"),
             "the build script no longer composes the base path"
-        );
-    }
-
-    #[test]
-    fn a_project_directory_distinguishes_guest_versions() {
-        // A project image is built against ONE base guest, so an upgrade
-        // must not reuse an image whose packages were resolved against the
-        // old one.
-        let root = Path::new("/r");
-        assert_ne!(
-            project_guest_dir(root, "26.11-abc", "aarch64", "k"),
-            project_guest_dir(root, "27.05-def", "aarch64", "k")
         );
     }
 

@@ -39,7 +39,6 @@
 
 use crate::config;
 use crate::decide::{Capabilities, Policy};
-use crate::eval::Invocation;
 use crate::layout::{ProjectId, ProjectPaths};
 use crate::store::approval::Approval;
 use crate::store::Store;
@@ -47,7 +46,7 @@ use crate::summary::{review_prompt, AccessSummary, Reason, Selection};
 use crate::supervise::{self, Children, Running, StartPlan};
 use crate::tap;
 use core::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// What `start` needs that is not in `rachna.nix`.
 ///
@@ -68,8 +67,6 @@ pub struct Context {
     pub home: PathBuf,
     /// This project's stable id.
     pub project: ProjectId,
-    /// The pinned nixpkgs the guest is built from.
-    pub nixpkgs: PathBuf,
     /// What the backend can enforce, as measured.
     pub capabilities: Capabilities,
     /// Whether `CAP_NET_ADMIN` is available (`tap.rs`).
@@ -146,11 +143,6 @@ pub enum StartError {
     Supervise(supervise::StartError),
     /// No guest image to boot.
     Boot(crate::boot::BootError),
-    /// The project image had to be built first and the build failed.
-    Build(crate::boot::BuildError),
-    /// Another `rachna` is building this project's image and it did not
-    /// finish in time.
-    BuildWait { dir: PathBuf },
 }
 
 impl fmt::Display for StartError {
@@ -172,45 +164,15 @@ impl fmt::Display for StartError {
             Self::Store { why } => write!(f, "cannot open the audit store: {why}"),
             Self::Supervise(error) => write!(f, "{error}"),
             Self::Boot(error) => write!(f, "{error}"),
-            Self::Build(error) => write!(f, "{error}"),
-            Self::BuildWait { dir } => write!(
-                f,
-                "another rachna is building the image in {} and it is still \
-                 not there. Wait for it, or remove {}.lock and retry",
-                dir.display(),
-                dir.display()
-            ),
         }
     }
 }
 
-impl core::error::Error for StartError {}
-
-/// Evaluates `rachna.nix` and parses it, with nothing trusted in between.
-///
-/// Separated from [`start`] so the restricted-evaluation step is testable
-/// against a real `nix eval` without launching a VM — which is how `23`'s
-/// sandbox tests already work.
-///
-/// # Errors
-///
-/// [`StartError::NoConfig`], [`StartError::Evaluation`] or
-/// [`StartError::Config`].
+/// Evaluates just the policy half — for commands that never launch.
 pub fn evaluate(context: &Context) -> Result<Policy, StartError> {
     evaluate_both(context).map(|(policy, _)| policy)
 }
 
-/// Evaluates `rachna.nix` into **both** artifacts `01` §2.3 specifies.
-///
-/// The one `start` calls: an `ExecSpec` is what decides which guest image
-/// to boot (`Image::find_for`), and [`evaluate`] discards it. Kept as a
-/// separate function because the policy half is what the gate and the
-/// policy tests want.
-///
-/// # Errors
-///
-/// The same as [`evaluate`]. A config broken in either half yields
-/// neither artifact — never a policy applied without its packages.
 pub fn evaluate_both(context: &Context) -> Result<(Policy, crate::exec::ExecSpec), StartError> {
     let config_file = context.config_file();
     if !config_file.exists() {
@@ -219,138 +181,37 @@ pub fn evaluate_both(context: &Context) -> Result<(Policy, crate::exec::ExecSpec
         });
     }
 
-    let invocation = Invocation::restricted(&context.project_dir, &config_file, &context.nixpkgs);
-    let mut command = std::process::Command::new("nix");
-    command.args(invocation.args());
-    // `23` §2: `NIX_PATH` is load-bearing. Without clearing it the user's own
-    // search-path entries stay reachable, so the import allowlist leaks
-    // whatever their environment happens to hold.
-    for name in invocation.cleared_env() {
-        command.env_remove(name);
-    }
-
-    let output = command.output().map_err(|error| StartError::Evaluation {
-        stderr: format!("could not run `nix`: {error}"),
+    // NATIVE evaluation: the flat `rachna.nix` subset is parsed in-process
+    // (`nixparse`), so `start` needs NO nix on the host — the previous
+    // `nix eval` shell-out made a bare `rachna start` fail on a machine
+    // without nix, which is exactly the out-of-the-box failure to avoid.
+    // The parsed value is the same JSON shape `nix eval --json` produced, so
+    // `config::parse_both` is unchanged.
+    let text = std::fs::read_to_string(&config_file).map_err(|error| StartError::Evaluation {
+        stderr: format!("cannot read {}: {error}", config_file.display()),
     })?;
-    let json = evaluation_output(&output)?;
+    let value = crate::nixparse::parse(&text).map_err(|error| StartError::Evaluation {
+        stderr: format!("{}: {error}", config_file.display()),
+    })?;
+    let json = serde_json::to_string(&value).map_err(|error| StartError::Evaluation {
+        stderr: format!("internal: parsed config did not serialize: {error}"),
+    })?;
     config::parse_both(&json, context.capabilities.clone())
         .map_err(|errors| StartError::Config { errors })
 }
 
-/// How long a second `start` waits for another process's in-flight image
-/// build before giving up. Builds fetch hundreds of MB on a cold cache, so
-/// this is minutes, not seconds.
-const BUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-
-/// The image `start` should boot, building the project's first when the
-/// config declares packages and no image carries them yet.
+/// The image `start` boots: always the ONE installed guest image.
 ///
-/// WHY `start` BUILDS RATHER THAN REFUSING: the alternative was booting
-/// the base image with a warning — a downgrade `idea.md` §16.2 forbids
-/// silently, and a warning that says "run `rachna build`" makes the common
-/// path (`cd project && rachna start`) two commands. The build is
-/// fetch-only (`boot::build_project_image`), happens on the host, and is
-/// keyed by the package set, so the second project with the same stack
-/// finds the image already there and this returns immediately.
-///
-/// A lock file (`<image-dir>.lock`, created atomically with `create_new`)
-/// keeps two simultaneous `start`s from assembling into the same
-/// directory; the loser waits for the kernel file to appear instead of
-/// building twice.
-///
-/// # Errors
-///
-/// [`StartError::Boot`] when no image exists at all, [`StartError::Build`]
-/// when the auto-build fails, [`StartError::BuildWait`] when a concurrent
-/// build does not finish in time.
+/// `environment.packages` are NOT baked into an image any more — they are
+/// passed to the guest on the kernel cmdline and installed INSIDE the guest
+/// by its own nix at boot (through the enforcing proxy), so declaring
+/// packages never requires nix on the host.
 pub fn ensure_image(
     context: &Context,
-    policy: &Policy,
-    exec: &crate::exec::ExecSpec,
+    _policy: &Policy,
+    _exec: &crate::exec::ExecSpec,
 ) -> Result<crate::boot::Image, StartError> {
-    ensure_image_with_wait(context, policy, exec, BUILD_WAIT)
-}
-
-/// `ensure_image` with the wait for a concurrent build as a parameter, so
-/// the lock-contention path is testable without waiting 30 minutes.
-fn ensure_image_with_wait(
-    context: &Context,
-    policy: &Policy,
-    exec: &crate::exec::ExecSpec,
-    wait: std::time::Duration,
-) -> Result<crate::boot::Image, StartError> {
-    let (image, provenance) =
-        crate::boot::Image::find_for(&context.rachna_root, exec).map_err(StartError::Boot)?;
-    if !provenance.needs_build() {
-        return Ok(image);
-    }
-
-    let dir = crate::layout::project_guest_dir(
-        &context.rachna_root,
-        crate::layout::GUEST_VERSION,
-        crate::boot::host_arch(),
-        &exec.closure_key(),
-    );
-    let lock_path = PathBuf::from(format!("{}.lock", dir.display()));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-    {
-        Ok(_guard_file) => {
-            eprintln!(
-                "rachna: building this project's guest image first — it declares \
-                 {} package(s) and none are in an image yet. Fetching on the host; \
-                 first start is slower, later starts are instant",
-                exec.packages.len()
-            );
-            let result = crate::boot::build_project_image(&context.rachna_root, exec, policy);
-            // Released even on failure, so one failed build does not wedge
-            // every later start.
-            let _ = std::fs::remove_file(&lock_path);
-            result.map_err(StartError::Build)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Someone else holds the lock: wait for their build to land.
-            if wait_for_image(&dir, std::time::Duration::from_secs(1), wait) {
-                let (image, provenance) = crate::boot::Image::find_for(&context.rachna_root, exec)
-                    .map_err(StartError::Boot)?;
-                if provenance == crate::boot::Provenance::Project {
-                    return Ok(image);
-                }
-            }
-            Err(StartError::BuildWait { dir })
-        }
-        Err(error) => Err(StartError::Build(crate::boot::BuildError::Io(error))),
-    }
-}
-
-/// Polls until the image's kernel file appears or the timeout elapses.
-fn wait_for_image(dir: &Path, poll: std::time::Duration, timeout: std::time::Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if dir.join("Image").is_file() {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(poll);
-    }
-}
-
-/// Interprets the `nix eval` output.
-///
-/// Extracted from [`evaluate_both`] so the success check is testable
-/// without running nix: a mutant flipping `!success` would otherwise only
-/// be catchable by an integration test that has nix on PATH.
-fn evaluation_output(output: &std::process::Output) -> Result<String, StartError> {
-    if !output.status.success() {
-        return Err(StartError::Evaluation {
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    crate::boot::Image::find(&context.rachna_root).map_err(StartError::Boot)
 }
 
 /// Everything between a policy and a launch, with no side effects.
@@ -987,7 +848,6 @@ mod tests {
             rachna_root: root.join("rachna"),
             home: root.join("home"),
             project: ProjectId::new("app-a3f2").expect("valid"),
-            nixpkgs: PathBuf::from("/nixpkgs"),
             capabilities: Capabilities::all(),
             tap: tap::Capability::Present,
             interactive: false,
@@ -1940,27 +1800,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn evaluation_output_accepts_only_successful_runs() {
-        use std::os::unix::process::ExitStatusExt;
-        let ok = std::process::Output {
-            status: std::process::ExitStatus::from_raw(0),
-            stdout: b"{}".to_vec(),
-            stderr: vec![],
-        };
-        assert_eq!(evaluation_output(&ok).expect("success"), "{}");
-        let failed = std::process::Output {
-            status: std::process::ExitStatus::from_raw(1 << 8),
-            stdout: vec![],
-            stderr: b"boom".to_vec(),
-        };
-        let err = evaluation_output(&failed).expect_err("a failed eval must error");
-        assert!(
-            matches!(&err, StartError::Evaluation { stderr } if stderr.contains("boom")),
-            "{err:?}"
-        );
-    }
-
-    #[test]
     fn launching_records_what_is_running_and_stopping_clears_it() {
         // The round trip `start` and `stop` depend on, with `sleep` standing
         // in for the hypervisor — the thing under test is the wiring.
@@ -2004,240 +1843,5 @@ mod tests {
         assert!(matches!(error, StartError::NoConfig { .. }), "{error:?}");
         assert!(error.to_string().contains("rachna init"), "{error}");
         let _ = std::fs::remove_dir_all(context.rachna_root.parent().expect("parent"));
-    }
-
-    #[test]
-    fn ensure_image_returns_an_existing_image_without_building() {
-        // The cache-hit path must not spawn nix at all: a project whose
-        // image exists returns it immediately, and a bare project gets the
-        // shared base. (Anything that tried to build here would fail in
-        // the test environment, where no nixpkgs pin resolves.)
-        let context = context("ensure-existing");
-        std::fs::create_dir_all(&context.project_dir).expect("project dir");
-        let base = crate::layout::guest_dir(
-            &context.rachna_root,
-            crate::layout::GUEST_VERSION,
-            crate::boot::host_arch(),
-        );
-        std::fs::create_dir_all(&base).expect("base dir");
-        for name in ["Image", "initramfs.gz", "root.img"] {
-            std::fs::write(base.join(name), name.as_bytes()).expect(name);
-        }
-        let policy = policy(Tier::None, Vec::new());
-
-        // Bare spec: the shared base, no build.
-        let image =
-            ensure_image(&context, &policy, &crate::exec::ExecSpec::default()).expect("base image");
-        assert!(image.kernel.starts_with(&base));
-
-        // Project spec with its image present: the project image, no build.
-        let exec = crate::exec::ExecSpec {
-            packages: vec!["ripgrep".to_owned()],
-            ..crate::exec::ExecSpec::default()
-        };
-        let project_dir = crate::layout::project_guest_dir(
-            &context.rachna_root,
-            crate::layout::GUEST_VERSION,
-            crate::boot::host_arch(),
-            &exec.closure_key(),
-        );
-        std::fs::create_dir_all(&project_dir).expect("project dir");
-        for name in ["Image", "initramfs.gz", "root.img"] {
-            std::fs::write(project_dir.join(name), name.as_bytes()).expect(name);
-        }
-        let image = ensure_image(&context, &policy, &exec).expect("project image");
-        assert!(image.kernel.starts_with(&project_dir));
-        let _ = std::fs::remove_dir_all(context.rachna_root.parent().expect("parent"));
-    }
-
-    #[test]
-    fn a_held_build_lock_makes_start_wait_and_then_report_it() {
-        // The `AlreadyExists` arm: another `start` holds `<dir>.lock`, so
-        // this one must WAIT and then report BuildWait — not try to build
-        // (guard -> false would return Build(Io(AlreadyExists)) instead)
-        // and not build anyway (guard -> true would swallow every error).
-        let context = context("lock-held");
-        std::fs::create_dir_all(&context.project_dir).expect("project dir");
-        let base = crate::layout::guest_dir(
-            &context.rachna_root,
-            crate::layout::GUEST_VERSION,
-            crate::boot::host_arch(),
-        );
-        std::fs::create_dir_all(&base).expect("base dir");
-        for name in ["Image", "initramfs.gz", "root.img"] {
-            std::fs::write(base.join(name), name.as_bytes()).expect(name);
-        }
-        let exec = crate::exec::ExecSpec {
-            packages: vec!["ripgrep".to_owned()],
-            ..crate::exec::ExecSpec::default()
-        };
-        let dir = crate::layout::project_guest_dir(
-            &context.rachna_root,
-            crate::layout::GUEST_VERSION,
-            crate::boot::host_arch(),
-            &exec.closure_key(),
-        );
-        // The other process's lock, with no image ever landing.
-        std::fs::write(format!("{}.lock", dir.display()), b"pid 1").expect("lock");
-        let policy = policy(Tier::None, Vec::new());
-        let error = ensure_image_with_wait(
-            &context,
-            &policy,
-            &exec,
-            std::time::Duration::from_millis(150),
-        )
-        .expect_err("must not build while the lock is held");
-        assert!(
-            matches!(error, StartError::BuildWait { .. }),
-            "expected BuildWait, got {error:?}"
-        );
-        assert!(error.to_string().contains("still"), "{error}");
-    }
-
-    #[test]
-    fn the_build_wait_budget_is_thirty_minutes() {
-        // Kills `*` -> `+`/`/` in `30 * 60`.
-        assert_eq!(BUILD_WAIT, std::time::Duration::from_secs(1800));
-    }
-
-    #[test]
-    fn a_build_that_lands_while_we_wait_is_returned() {
-        // Kills `==` -> `!=` on `provenance == Provenance::Project` in the
-        // lock-wait path: when the other process's image lands and IS the
-        // project image, the waiter must return it, not BuildWait.
-        let context = context("lock-lands");
-        std::fs::create_dir_all(&context.project_dir).expect("project dir");
-        let base = crate::layout::guest_dir(
-            &context.rachna_root,
-            crate::layout::GUEST_VERSION,
-            crate::boot::host_arch(),
-        );
-        std::fs::create_dir_all(&base).expect("base dir");
-        for name in ["Image", "initramfs.gz", "root.img"] {
-            std::fs::write(base.join(name), name.as_bytes()).expect(name);
-        }
-        let exec = crate::exec::ExecSpec {
-            packages: vec!["ripgrep".to_owned()],
-            ..crate::exec::ExecSpec::default()
-        };
-        let dir = crate::layout::project_guest_dir(
-            &context.rachna_root,
-            crate::layout::GUEST_VERSION,
-            crate::boot::host_arch(),
-            &exec.closure_key(),
-        );
-        // The other process's lock, and its image lands 100 ms in.
-        std::fs::write(format!("{}.lock", dir.display()), b"pid 1").expect("lock");
-        let land = dir.clone();
-        let lander = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            std::fs::create_dir_all(&land).expect("land dir");
-            for name in ["Image", "initramfs.gz", "root.img"] {
-                std::fs::write(land.join(name), b"x").expect(name);
-            }
-        });
-        let policy = policy(Tier::None, Vec::new());
-        let image =
-            ensure_image_with_wait(&context, &policy, &exec, std::time::Duration::from_secs(10))
-                .expect("the landed project image is returned, not an error");
-        lander.join().expect("lander");
-        assert!(
-            image.root.starts_with(&dir),
-            "expected the project image under {}, got {}",
-            dir.display(),
-            image.root.display()
-        );
-        let _ = std::fs::remove_dir_all(context.rachna_root.parent().expect("parent"));
-        let _ = std::fs::remove_dir_all(context.rachna_root.parent().expect("parent"));
-    }
-
-    #[test]
-    fn a_lock_error_that_is_not_already_exists_is_not_treated_as_a_held_lock() {
-        // The other direction of the same guard: EACCES (here: the guests
-        // dir is read-only) must surface as a build IO error, not as
-        // "someone else holds the lock" — which would wait 30 minutes and
-        // then blame a lock that does not exist.
-        let context = context("lock-eacces");
-        std::fs::create_dir_all(&context.project_dir).expect("project dir");
-        let base = crate::layout::guest_dir(
-            &context.rachna_root,
-            crate::layout::GUEST_VERSION,
-            crate::boot::host_arch(),
-        );
-        std::fs::create_dir_all(&base).expect("base dir");
-        for name in ["Image", "initramfs.gz", "root.img"] {
-            std::fs::write(base.join(name), name.as_bytes()).expect(name);
-        }
-        let guests = base.parent().expect("guests dir").to_path_buf();
-        let mut perms = std::fs::metadata(&guests).expect("meta").permissions();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            perms.set_mode(0o555);
-        }
-        std::fs::set_permissions(&guests, perms).expect("chmod");
-        // The precondition of this test is that the chmod is ENFORCED. It is
-        // not for root (the Arch gate runs in a docker container as euid 0),
-        // so probe it directly rather than reading euid: if a write still
-        // succeeds, the EACCES setup below cannot fail and the test would
-        // assert on a scenario that does not exist.
-        let probe = guests.join(".rachna-eacces-probe");
-        if std::fs::write(&probe, b"x").is_ok() {
-            let _ = std::fs::remove_file(&probe);
-            return;
-        }
-        let exec = crate::exec::ExecSpec {
-            packages: vec!["ripgrep".to_owned()],
-            ..crate::exec::ExecSpec::default()
-        };
-        let policy = policy(Tier::None, Vec::new());
-        let result = ensure_image_with_wait(
-            &context,
-            &policy,
-            &exec,
-            std::time::Duration::from_millis(150),
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&guests).expect("meta").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&guests, perms).expect("chmod back");
-        }
-        match result {
-            Err(StartError::Build(crate::boot::BuildError::Io(error))) => {
-                assert_eq!(
-                    error.kind(),
-                    std::io::ErrorKind::PermissionDenied,
-                    "{error}"
-                );
-            }
-            other => panic!("expected Build(Io(PermissionDenied)), got {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(context.rachna_root.parent().expect("parent"));
-    }
-
-    #[test]
-    fn wait_for_image_sees_a_late_kernel_and_times_out_on_a_missing_one() {
-        let dir = scratch("wait-image");
-        // Nobody writes the kernel: times out false.
-        assert!(!wait_for_image(
-            &dir,
-            std::time::Duration::from_millis(20),
-            std::time::Duration::from_millis(150)
-        ));
-        // A concurrent builder lands it mid-wait: true.
-        let writer_dir = dir.clone();
-        let writer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            std::fs::write(writer_dir.join("Image"), b"k").expect("kernel");
-        });
-        assert!(wait_for_image(
-            &dir,
-            std::time::Duration::from_millis(20),
-            std::time::Duration::from_secs(5)
-        ));
-        writer.join().expect("writer");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

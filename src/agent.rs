@@ -250,10 +250,25 @@ pub fn serve<S: Read + Write>(
 ///
 /// A `String` describing why the command could not be launched. The caller
 /// reports that to the host as exit 127 rather than treating it as fatal.
+/// PATH for commands run in the guest: the agent's own PATH with the nix
+/// default profile's bin prepended when it exists. Resolved per command,
+/// not once at agent start, because boot-time package installs finish after
+/// the agent has already spawned (`hello` installed but `hello: not found`
+/// was the measured symptom).
+pub fn guest_path() -> String {
+    const PROFILE_BIN: &str = "/nix/var/nix/profiles/default/bin";
+    let mut path = std::env::var("PATH").unwrap_or_else(|_| "/bin:/sbin".to_string());
+    if std::path::Path::new(PROFILE_BIN).is_dir() && !path.starts_with(PROFILE_BIN) {
+        path = format!("{PROFILE_BIN}:{path}");
+    }
+    path
+}
+
 pub fn run_with_shell(command: &str) -> Result<Output, String> {
     let output = std::process::Command::new("sh")
         .arg("-c")
         .arg(command)
+        .env("PATH", guest_path())
         .output()
         .map_err(|error| error.to_string())?;
     Ok(Output {

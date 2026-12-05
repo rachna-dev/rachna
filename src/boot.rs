@@ -130,79 +130,6 @@ impl Image {
         Self::in_dir(dir)
     }
 
-    /// Finds the image for a project, preferring one built for its packages.
-    ///
-    /// # The two cases, and why a fallback rather than an error
-    ///
-    /// A spec declaring no packages and no services ([`ExecSpec::is_bare`])
-    /// wants the shared base image, and gets it — that is the common case
-    /// and it must not require a build.
-    ///
-    /// A spec that DOES declare packages wants an image built for them. If
-    /// that image is not installed yet, this falls back to the base rather
-    /// than refusing: the base guest ships `devenv` and `direnv`
-    /// (`guest/guest.nix`), so a project can still work in it while the
-    /// build is arranged. The caller is told which it got, because "your
-    /// packages are not here yet" is information a user needs — silently
-    /// booting the base image is the kind of quiet downgrade `idea.md`
-    /// §16.2 forbids.
-    ///
-    /// # Errors
-    ///
-    /// The same as [`Image::find`], and for the same reasons: a project
-    /// directory that exists but is incomplete names its missing file
-    /// rather than silently falling back, because an incomplete image is a
-    /// broken install rather than an absent one.
-    pub fn find_for(
-        rachna_root: &Path,
-        exec: &crate::exec::ExecSpec,
-    ) -> Result<(Self, Provenance), BootError> {
-        if exec.is_bare() {
-            return Ok((Self::find(rachna_root)?, Provenance::Base));
-        }
-        let dir = crate::layout::project_guest_dir(
-            rachna_root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-            &exec.closure_key(),
-        );
-        // THE KERNEL, not the directory.
-        //
-        // `dir.is_dir()` was the first version and it broke `rachna start`
-        // as soon as `rachna build` existed:
-        //
-        //   $ rachna build      # writes <dir>/closure-path
-        //   $ rachna start
-        //   rachna: the guest image is incomplete:
-        //     …-35e97d38cf5431ea/Image is missing. Rebuild it:
-        //       ./ci/build-guest.sh
-        //
-        // `build` creates that directory to record the closure path, so
-        // the directory exists with no image in it — and the old check
-        // committed to it, then reported a broken install and pointed at
-        // the wrong script. The advice was unfollowable: `build-guest.sh`
-        // builds the BASE image and would never populate a project
-        // directory.
-        //
-        // An image's identity is its kernel, so that is what is tested.
-        // `in_dir` still reports a SPECIFIC missing file afterwards, which
-        // keeps the real case — a kernel present and an initramfs missing,
-        // i.e. a genuinely broken install — distinguishable from a build
-        // that has not produced an image yet.
-        if dir.join("Image").is_file() {
-            return Ok((Self::in_dir(dir)?, Provenance::Project));
-        }
-        // A CLOSURE WITHOUT AN IMAGE is its own state, because the advice
-        // differs: telling someone to run `rachna build` after they just
-        // ran it reads as the tool being broken.
-        let provenance = if crate::closure::closure_record(&dir).is_file() {
-            Provenance::ClosureBuiltButNoImage
-        } else {
-            Provenance::BaseNotYetBuilt
-        };
-        Ok((Self::find(rachna_root)?, provenance))
-    }
-
     /// The three files, verified, in one directory.
     ///
     /// Factored out of [`Image::find`] so the project path checks the same
@@ -226,75 +153,16 @@ impl Image {
     }
 }
 
-/// Which image a project got, so the CLI can say so.
-///
-/// Reported rather than inferred: `idea.md` §16.2 forbids a silent
-/// downgrade, and booting the base image when a project asked for packages
-/// is exactly that unless it is stated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Provenance {
-    /// The project declared no packages, so the shared base image is right.
-    Base,
-    /// An image built for this project's package set.
-    Project,
-    /// The project declared packages and nothing has been built for them.
-    ///
-    /// The base guest boots, but the declared packages are NOT present and
-    /// the user must be told — and told to run `rachna build`.
-    BaseNotYetBuilt,
-    /// The closure IS built; turning it into an image is not implemented.
-    ///
-    /// Distinct from [`Self::BaseNotYetBuilt`] because the advice differs
-    /// and the wrong advice is worse than none. Measured: after a
-    /// successful `rachna build`, `start` told the user to run `rachna
-    /// build` — which they had just done, and which would change nothing.
-    /// A message that names an action the user already took reads as the
-    /// tool not working.
-    ClosureBuiltButNoImage,
-}
-
-impl Provenance {
-    /// Whether `start` must build the project image before booting.
-    ///
-    /// `Base` and `Project` carry everything the config declared; the
-    /// other two mean packages are declared but no image holds them, and
-    /// booting anyway would be the silent downgrade `idea.md` §16.2
-    /// forbids — so `start` builds first (see `run::ensure_image`).
-    #[must_use]
-    pub const fn needs_build(self) -> bool {
-        matches!(self, Self::BaseNotYetBuilt | Self::ClosureBuiltButNoImage)
-    }
-
-    /// What to tell the user, or nothing when there is nothing to say.
-    #[must_use]
-    pub const fn warning(self) -> Option<&'static str> {
-        match self {
-            Self::Base | Self::Project => None,
-            // DOES NOT CLAIM `devenv shell` STILL WORKS, which an earlier
-            // version of this message did. `26` §6b measured it inside the
-            // real guest: devenv 2.4.0 and nix 2.34.8 are both present and
-            // working, and `devenv shell` fails at its first step —
-            // locking `github:cachix/devenv` — because
-            // `substituters = mkForce []` and deny-by-default networking
-            // mean the guest cannot fetch anything. Telling a user to fall
-            // back on something that cannot work is worse than saying
-            // nothing.
-            // The closure exists, so "run `rachna build`" would be wrong
-            // advice — they did. Says what is actually missing instead.
-            Self::ClosureBuiltButNoImage => Some(
-                "this project's packages are built, but assembling them \
-                 into a guest image is not implemented yet — so the base \
-                 guest is booting WITHOUT them. Nothing you can run fixes \
-                 this today; it is the next piece of work",
-            ),
-            Self::BaseNotYetBuilt => Some(
-                "this project declares packages and no image is built for \
-                 them yet. `rachna start` builds one automatically (fetched \
-                 on the host, because a guest that could fetch its own would \
-                 escape the network policy); `rachna build` does it up front",
-            ),
-        }
-    }
+/// How the guest is booted: proxy mode (rootless allowlist, no NIC) and the
+/// declared `environment.packages` (installed inside the guest at boot).
+/// Bundled because they always travel together and `launch_for` already sits
+/// at clippy's argument limit.
+#[derive(Debug)]
+pub struct Boot<'a> {
+    /// Rootless allowlist: no network device, CONNECT proxy on vsock instead.
+    pub proxy: bool,
+    /// `environment.packages`, installed guest-side at boot.
+    pub packages: &'a [String],
 }
 
 /// The two disks of a project VM: the per-project copy of the root image
@@ -324,9 +192,10 @@ pub fn launch_for(
     project_dir: &Path,
     home: &Path,
     volumes: Volumes,
-    proxy: bool,
+    boot: &Boot,
 ) -> Launch {
     let Volumes { root, state } = volumes;
+    let Boot { proxy, packages } = boot;
     let shares = shares_for(policy, project_dir, home);
     Launch {
         kernel: image.kernel.clone(),
@@ -338,11 +207,12 @@ pub fn launch_for(
         // `mount_parameters` for why that is the only channel available
         // before the guest has mounted anything.
         cmdline: format!(
-            "console=hvc0 root=/dev/vda rw{}{}{}{}{}",
+            "console=hvc0 root=/dev/vda rw{}{}{}{}{}{}",
             mount_parameters(&shares),
             substituter_parameters(policy),
             forward_parameters(policy),
-            proxy_parameters(proxy),
+            proxy_parameters(*proxy),
+            packages_parameters(packages),
             image
                 .init
                 .as_ref()
@@ -380,18 +250,40 @@ pub fn launch_for(
         // interface, and reaches the outside only through the host's
         // CONNECT proxy, which enforces the allowlist per connection
         // without root. Both at once would be a second, unfiltered path.
-        network: if proxy {
+        network: if *proxy {
             None
         } else {
             network_attachment(policy)
         },
-        proxy,
+        proxy: *proxy,
     }
 }
 
 /// The kernel-cmdline channel for proxy mode: the guest agent reads this
 /// and points `HTTPS_PROXY` at its own loopback bridge, which forwards to
 /// the host's proxy over vsock (`crate::proxy`).
+/// The declared `environment.packages`, as a kernel-cmdline parameter the
+/// guest's init reads and installs with its OWN nix at boot (through the
+/// enforcing proxy) — so packages never require nix on the host. Names are
+/// validated to the nixpkgs-attribute charset; anything else is dropped with
+/// a note rather than passed through to a shell line.
+fn packages_parameters(packages: &[String]) -> String {
+    let names: Vec<&str> = packages
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+        })
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(" rachna.packages={}", names.join(","))
+}
+
 fn proxy_parameters(proxy: bool) -> String {
     if proxy {
         format!(
@@ -772,9 +664,6 @@ pub fn provision_root(image: &Image, paths: &ProjectPaths) -> Result<PathBuf, st
 // `$(dirname "$0")/../guest/…`, so the materialised layout has to keep the
 // `ci/` + `guest/` shape — a drift guard test below asserts the embedded
 // copies are byte-identical to the repo files.
-const BUILD_GUEST_SH: &str = include_str!("../ci/build-guest.sh");
-const AARCH64_INIT_SH: &str = include_str!("../guest/aarch64-init.sh");
-const TODOS_JS: &str = include_str!("../guest/todos.js");
 
 /// A runnable copy of `ci/build-guest.sh`.
 ///
@@ -782,348 +671,6 @@ const TODOS_JS: &str = include_str!("../guest/todos.js");
 /// binary — where `env!("CARGO_MANIFEST_DIR")` names a CI runner path that
 /// does not exist on the user's machine — the embedded copies are written
 /// to a temp dir in the same `ci/` + `guest/` layout, and the temp dir is
-/// removed when this value is dropped.
-#[derive(Debug)]
-pub struct BuilderScript {
-    path: PathBuf,
-    materialized: Option<PathBuf>,
-}
-
-impl BuilderScript {
-    /// The script to run with `bash`.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// The prebuilt guest agent for this host's arch, when the installer
-    /// put one in `<rachna_root>/libexec/` — handed to the script as
-    /// `RACHNA_GUEST_AGENT` so it does not have to cross-compile the agent
-    /// from a source checkout it does not have.
-    #[must_use]
-    pub fn prebuilt_agent(&self, rachna_root: &Path) -> Option<PathBuf> {
-        let candidate = rachna_root
-            .join("libexec")
-            .join(format!("rachna-guest-agent-{}", host_arch()));
-        candidate.is_file().then_some(candidate)
-    }
-}
-
-impl Drop for BuilderScript {
-    fn drop(&mut self) {
-        if let Some(dir) = self.materialized.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
-
-/// Writes the embedded builder files into `dir` in the layout the script
-/// expects (`ci/build-guest.sh`, `guest/aarch64-init.sh`, `guest/todos.js`)
-/// and returns the script path.
-fn materialize_builder(dir: &Path) -> std::io::Result<PathBuf> {
-    let ci = dir.join("ci");
-    let guest = dir.join("guest");
-    std::fs::create_dir_all(&ci)?;
-    std::fs::create_dir_all(&guest)?;
-    std::fs::write(ci.join("build-guest.sh"), BUILD_GUEST_SH)?;
-    std::fs::write(guest.join("aarch64-init.sh"), AARCH64_INIT_SH)?;
-    std::fs::write(guest.join("todos.js"), TODOS_JS)?;
-    Ok(ci.join("build-guest.sh"))
-}
-
-/// Resolves the image-assembly script, preferring the source checkout.
-///
-/// # Errors
-///
-/// The underlying IO error when the embedded copies cannot be written.
-pub fn builder_script() -> std::io::Result<BuilderScript> {
-    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/build-guest.sh");
-    if dev.is_file() {
-        return Ok(BuilderScript {
-            path: dev,
-            materialized: None,
-        });
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!("rachna-builder-{}-{nanos}", std::process::id()));
-    let path = materialize_builder(&dir)?;
-    Ok(BuilderScript {
-        path,
-        materialized: Some(dir),
-    })
-}
-
-/// Why a project image could not be built.
-#[derive(Debug)]
-pub enum BuildError {
-    /// The pinned nixpkgs could not be resolved to a store path.
-    Pin { stderr: String },
-    /// The package list could not be planned.
-    Plan(crate::closure::PlanError),
-    /// Packages with no prebuilt binary would have to compile (`06` §27:
-    /// rachna fetches, it does not compile).
-    WouldCompile(Vec<String>),
-    /// `nix build` itself failed.
-    Build { stderr: String },
-    /// The build succeeded but printed no store path.
-    NoStorePath,
-    /// The assembly script could not run or failed.
-    Assemble { why: String },
-    /// After assembly, the project image still is not there.
-    StillMissing { dir: PathBuf },
-    /// IO while recording the closure.
-    Io(std::io::Error),
-}
-
-impl std::fmt::Display for BuildError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Pin { stderr } => write!(
-                f,
-                "cannot resolve the pinned nixpkgs ({}):\n{}",
-                crate::layout::nixpkgs_flake_ref(),
-                stderr.trim()
-            ),
-            Self::Plan(why) => write!(f, "{why}"),
-            Self::WouldCompile(names) => {
-                writeln!(f, "these packages have no prebuilt binary for this system,")?;
-                writeln!(f, "so building them here would compile from source:")?;
-                for name in names {
-                    writeln!(f, "  {name}")?;
-                }
-                write!(
-                    f,
-                    "\nRachna fetches, it does not compile. Pick a package that \
-                     is cached for this system, or add a prebuilt one to your store."
-                )
-            }
-            Self::Build { stderr } => write!(f, "the build failed:\n{}", stderr.trim()),
-            Self::NoStorePath => {
-                f.write_str("the build reported success but printed no store path")
-            }
-            Self::Assemble { why } => write!(f, "the image assembly failed: {why}"),
-            Self::StillMissing { dir } => write!(
-                f,
-                "the build reported success but {} still has no kernel",
-                dir.display()
-            ),
-            Self::Io(error) => write!(f, "{error}"),
-        }
-    }
-}
-
-impl std::error::Error for BuildError {}
-
-/// Builds the guest image for this project's declared packages, host-side.
-///
-/// This is the whole of `rachna build`, in the library so that BOTH the
-/// explicit verb and `start`'s auto-build (when the config declares
-/// packages and no image carries them yet — `run::ensure_image`) run the
-/// same code. Two copies would diverge on the measured details the script
-/// and the plan carry.
-///
-/// Fetch-only: a dry run refuses any package that would compile (`06` §27).
-/// The guest never fetches — `19` §3 — so everything is resolved here on
-/// the host, against the pinned nixpkgs.
-///
-/// # Errors
-///
-/// Any step failing, with the stage named.
-/// Pure half of the pin resolution. Extracted from `build_project_image`
-/// because the sweep found the match guard `usable_output(output.ok, …)`
-/// replaced with `true`/`false` surviving — nothing drove it without a real
-/// `nix`, and the fast mutation gate excludes real-nix tests for time.
-fn pin_from_output(output: crate::closure::NixOutput) -> Result<PathBuf, BuildError> {
-    use crate::closure::usable_output;
-    if usable_output(output.ok, &output.stdout) {
-        Ok(PathBuf::from(output.stdout.trim()))
-    } else {
-        Err(BuildError::Pin {
-            stderr: output.stderr,
-        })
-    }
-}
-
-/// Pure half of the dry-run precheck (same extraction reason: `!…is_empty()`
-/// with the `!` deleted survived).
-fn require_nothing_to_compile(to_compile: Vec<String>) -> Result<(), BuildError> {
-    if to_compile.is_empty() {
-        Ok(())
-    } else {
-        Err(BuildError::WouldCompile(to_compile))
-    }
-}
-
-/// Pure half of the build invocation (`Ok(output) if output.ok` guards
-/// replaced with `true`/`false` survived for the same reason).
-fn build_output(
-    output: crate::closure::NixOutput,
-) -> Result<crate::closure::NixOutput, BuildError> {
-    if output.ok {
-        Ok(output)
-    } else {
-        Err(BuildError::Build {
-            stderr: output.stderr,
-        })
-    }
-}
-
-/// Pure half of the store-path parsing (the `-man`/`-doc`/empty filters).
-fn store_paths_from_stdout(stdout: &str) -> Vec<&str> {
-    stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .filter(|line| !line.ends_with("-man") && !line.ends_with("-doc"))
-        .collect()
-}
-
-/// Pure half of the entrypoint choice (`name == "dev"` flipped survived).
-fn dev_entrypoint(exec: &crate::exec::ExecSpec) -> String {
-    exec.entrypoints
-        .iter()
-        .find(|(name, _)| name == "dev")
-        .or_else(|| exec.entrypoints.first())
-        .map(|(_, command)| command.clone())
-        .unwrap_or_default()
-}
-
-/// Pure half of the final status match (`status.success()` guards replaced
-/// with `true`/`false` survived).
-fn check_assemble(status: std::process::ExitStatus) -> Result<(), BuildError> {
-    if status.success() {
-        Ok(())
-    } else {
-        Err(BuildError::Assemble {
-            why: format!("exit {status}"),
-        })
-    }
-}
-
-pub fn build_project_image(
-    rachna_root: &Path,
-    exec: &crate::exec::ExecSpec,
-    policy: &crate::decide::Policy,
-) -> Result<Image, BuildError> {
-    use crate::closure::{spawn, would_compile, BuildPlan};
-
-    // THE PIN, RESOLVED TO A STORE PATH. `layout` owns the full revision;
-    // `nix eval <flake>#path` turns it into a path. A download, not a
-    // build, so it is inside the fetch-only promise.
-    let pin = match spawn(
-        &[
-            "eval".into(),
-            "--raw".into(),
-            format!("{}#path", crate::layout::nixpkgs_flake_ref()).into(),
-        ],
-        &["NIX_PATH"],
-    ) {
-        Ok(output) => pin_from_output(output)?,
-        Err(why) => return Err(BuildError::Assemble { why }),
-    };
-
-    let plan = BuildPlan::for_spec(exec, &pin).map_err(BuildError::Plan)?;
-
-    // ASKED FIRST: a dry run says what WOULD be compiled, and a package
-    // with no prebuilt binary is reported rather than becoming a long wait.
-    let dry = spawn(&plan.dry_run_args(), plan.cleared_env())
-        .map_err(|why| BuildError::Assemble { why })?;
-    let to_compile = would_compile(&dry.stderr, plan.closure_key());
-    require_nothing_to_compile(to_compile)?;
-
-    println!("building {} package(s)", exec.packages.len());
-    let built = match spawn(plan.args(), plan.cleared_env()) {
-        Ok(output) => build_output(output)?,
-        Err(why) => return Err(BuildError::Assemble { why }),
-    };
-
-    // Several paths, one per line: the expression evaluates to a LIST,
-    // because a Mac cannot build a Linux `buildEnv`. `-man`/`-doc`
-    // outputs are dropped — `nix build` prints every output of a
-    // multi-output package.
-    let store_paths: Vec<&str> = store_paths_from_stdout(&built.stdout);
-    if store_paths.is_empty() {
-        return Err(BuildError::NoStorePath);
-    }
-
-    // RECORDED beside the image: `nix build --print-out-paths` is the only
-    // thing that knows these paths, and re-running the build to ask again
-    // would defeat the caching this exists for.
-    let dir = crate::layout::project_guest_dir(
-        rachna_root,
-        crate::layout::GUEST_VERSION,
-        host_arch(),
-        plan.closure_key(),
-    );
-    std::fs::create_dir_all(&dir).map_err(BuildError::Io)?;
-    std::fs::write(
-        crate::closure::closure_record(&dir),
-        format!("{}\n", store_paths.join("\n")),
-    )
-    .map_err(BuildError::Io)?;
-    for path in &store_paths {
-        println!("  package: {path}");
-    }
-    println!(
-        "  recorded: {}",
-        crate::closure::closure_record(&dir).display()
-    );
-
-    // AND THEN THE IMAGE, because a closure on disk is not runnable.
-    let entrypoint = dev_entrypoint(exec);
-
-    println!("assembling the guest image");
-    let script = builder_script().map_err(BuildError::Io)?;
-    let mut builder = std::process::Command::new("bash");
-    builder
-        .arg(script.path())
-        .arg(&dir)
-        .arg(host_arch())
-        .env("RACHNA_CLOSURE", store_paths.join(" "))
-        .env("RACHNA_ENTRYPOINT", &entrypoint)
-        // `environment.variables` as NAME=value lines, PLUS one placeholder
-        // per declared `secrets` entry — never the value (`00` §3.6). One
-        // string with newlines, NOT the process environment, so a variable
-        // named like one of the script's own cannot change the assembly.
-        .env("RACHNA_VARIABLES", {
-            let mut text = exec.variables_file_text();
-            for line in crate::credential::placeholder_env_lines(policy) {
-                text.push_str(&line);
-                text.push('\n');
-            }
-            text
-        })
-        .env("RACHNA_CLOSURE_KEY", plan.closure_key());
-    if let Some(agent) = script.prebuilt_agent(rachna_root) {
-        builder.env("RACHNA_GUEST_AGENT", agent);
-    }
-    match builder.status() {
-        Ok(status) => check_assemble(status)?,
-        Err(error) => {
-            return Err(BuildError::Assemble {
-                why: format!("cannot run {}: {error}", script.path().display()),
-            });
-        }
-    }
-
-    println!();
-    println!("  image: {}", dir.display());
-    if entrypoint.is_empty() {
-        println!("  no entrypoint declared — `rachna start` boots a shell");
-    } else {
-        println!("  entrypoint: {entrypoint}");
-    }
-
-    // The kernel is the image's identity (see `find_for`), so re-resolve
-    // rather than trusting the script's exit status.
-    match Image::find_for(rachna_root, exec) {
-        Ok((image, Provenance::Project)) => Ok(image),
-        Ok((_, _)) | Err(_) => Err(BuildError::StillMissing { dir }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,6 +702,26 @@ mod tests {
         assert_eq!(forward_parameters(&policy), " rachna.forward=5432,6379");
         policy.grants.clear();
         assert_eq!(forward_parameters(&policy), "");
+    }
+
+    #[test]
+    fn declared_packages_ride_the_cmdline_and_weird_names_are_dropped() {
+        // The guest installs these itself at boot, so the cmdline is the
+        // only channel — and a name is validated to the nixpkgs-attribute
+        // charset, because the guest parses this into a nix invocation.
+        assert_eq!(
+            packages_parameters(&["nodejs_22".to_owned(), "postgresql_16".to_owned()]),
+            " rachna.packages=nodejs_22,postgresql_16"
+        );
+        assert_eq!(packages_parameters(&[]), "");
+        assert_eq!(
+            packages_parameters(&[
+                "hello".to_owned(),
+                "evil;rm -rf /".to_owned(),
+                "".to_owned()
+            ]),
+            " rachna.packages=hello"
+        );
     }
 
     #[test]
@@ -1192,7 +759,10 @@ mod tests {
                 root: PathBuf::from("/tmp/root.img"),
                 state: PathBuf::from("/tmp/state.img"),
             },
-            true,
+            &Boot {
+                proxy: true,
+                packages: &[],
+            },
         );
         assert!(launch.proxy);
         // No device: with a network device attached, the guest would have a
@@ -1212,7 +782,10 @@ mod tests {
                 root: PathBuf::from("/tmp/root.img"),
                 state: PathBuf::from("/tmp/state.img"),
             },
-            false,
+            &Boot {
+                proxy: false,
+                packages: &[],
+            },
         );
         assert!(!plain.proxy);
         assert!(!plain.cmdline.contains(crate::proxy::CMDLINE_PROXY_PARAM));
@@ -1371,335 +944,6 @@ mod tests {
     }
 
     /// An `ExecSpec` declaring `packages`.
-    fn spec_with(packages: &[&str]) -> crate::exec::ExecSpec {
-        crate::exec::ExecSpec {
-            packages: packages.iter().map(|p| (*p).to_owned()).collect(),
-            ..crate::exec::ExecSpec::default()
-        }
-    }
-
-    #[test]
-    fn a_project_with_no_packages_uses_the_shared_base_image() {
-        // The COMMON case, and it must not require a build. `08` §4.1.1
-        // calls the shared guest directory the only shared thing — 493 MB
-        // per guest version rather than per project.
-        let root = scratch("bare-spec");
-        install_image(&crate::layout::guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-        ));
-
-        let (image, provenance) =
-            Image::find_for(&root, &crate::exec::ExecSpec::default()).expect("the base image");
-        assert_eq!(provenance, Provenance::Base);
-        assert_eq!(provenance.warning(), None, "nothing to warn about");
-        assert!(image.kernel.ends_with("Image"));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_project_with_packages_gets_the_image_built_for_them() {
-        // THE case this wiring exists for. Before it, packages had nowhere
-        // to go and the image shipped Node and Postgres baked in — so every
-        // project booted with someone else's dependencies.
-        let root = scratch("project-spec");
-        let exec = spec_with(&["nodejs_22", "postgresql_16"]);
-        // Both installed, so the test proves a PREFERENCE rather than
-        // merely the absence of the base.
-        install_image(&crate::layout::guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-        ));
-        let project_dir = crate::layout::project_guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-            &exec.closure_key(),
-        );
-        install_image(&project_dir);
-
-        let (image, provenance) = Image::find_for(&root, &exec).expect("the project image");
-        assert_eq!(provenance, Provenance::Project);
-        assert_eq!(provenance.warning(), None);
-        assert!(
-            image.kernel.starts_with(&project_dir),
-            "{:?} is not in the project's image directory",
-            image.kernel
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn provenance_decides_whether_start_must_build_first() {
-        // The pure half of auto-build-on-start: `start` must build exactly
-        // when the config declared packages and no image carries them —
-        // never for a bare config (the shared base is correct there) and
-        // never when the project image already exists.
-        assert!(!Provenance::Base.needs_build());
-        assert!(!Provenance::Project.needs_build());
-        assert!(Provenance::BaseNotYetBuilt.needs_build());
-        assert!(Provenance::ClosureBuiltButNoImage.needs_build());
-    }
-
-    #[test]
-    fn a_declared_package_set_with_no_image_yet_says_so_rather_than_booting_quietly() {
-        // `idea.md` §16.2 forbids a silent downgrade: the declared packages
-        // are NOT there, and a user who is not told will debug a missing
-        // `node` as though the image were broken.
-        let root = scratch("not-built");
-        install_image(&crate::layout::guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-        ));
-
-        let (_, provenance) =
-            Image::find_for(&root, &spec_with(&["nodejs_22"])).expect("the base image still boots");
-        assert_eq!(provenance, Provenance::BaseNotYetBuilt);
-        // `start` builds in this case rather than booting the base without
-        // the declared packages — the no-silent-downgrade rule is enforced
-        // by building, not by warning.
-        assert!(provenance.needs_build());
-        let warning = provenance.warning().expect("this case must warn");
-        assert!(warning.contains("no image is built"), "{warning}");
-        // NAMES THE COMMAND (`00` §3.3). A warning with no action leaves
-        // the user guessing what to run.
-        assert!(warning.contains("rachna build"), "{warning}");
-        // MUST NOT claim `devenv shell` is a workaround. An earlier version
-        // said "where `devenv shell` still works", and `26` §6b measured
-        // that inside the real guest: devenv is present and FAILS, because
-        // `substituters = mkForce []` means it cannot lock its own inputs.
-        // Pointing a user at something that cannot work is worse than
-        // saying nothing.
-        assert!(
-            !warning.contains("devenv shell"),
-            "`26` §6b: devenv shell cannot work in the guest: {warning}"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn two_projects_with_the_same_packages_share_one_image() {
-        // The cache-hit property, end to end: the second project's first
-        // `rachna start` must find the image the first one built. Keying by
-        // project id instead would build the same image once per project,
-        // which for a team sharing a stack is the cost this avoids.
-        let root = scratch("shared-image");
-        let one = spec_with(&["nodejs_22", "postgresql_16"]);
-        // Written in the other order, which `ExecSpec` preserves and
-        // `closure_key` must not.
-        let other = spec_with(&["postgresql_16", "nodejs_22"]);
-        install_image(&crate::layout::guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-        ));
-        install_image(&crate::layout::project_guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-            &one.closure_key(),
-        ));
-
-        let (first, _) = Image::find_for(&root, &one).expect("built for one");
-        let (second, provenance) = Image::find_for(&root, &other).expect("a hit for the other");
-        assert_eq!(provenance, Provenance::Project, "the second must HIT");
-        assert_eq!(first.kernel, second.kernel);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_different_package_set_does_not_reuse_another_projects_image() {
-        // The other half: a hit must require the SAME packages. Reusing an
-        // image built for a different set would boot a guest missing what
-        // the project declared, with nothing saying so.
-        let root = scratch("no-false-hit");
-        install_image(&crate::layout::guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-        ));
-        install_image(&crate::layout::project_guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-            &spec_with(&["nodejs_22"]).closure_key(),
-        ));
-
-        let (_, provenance) = Image::find_for(&root, &spec_with(&["python3"]))
-            .expect("the base image is the fallback");
-        assert_eq!(provenance, Provenance::BaseNotYetBuilt);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_built_closure_does_not_tell_you_to_build_it_again() {
-        // MEASURED DEFECT. After a successful `rachna build`, `start` said
-        //
-        //   this project declares packages and no image is built for them
-        //   yet … Run `rachna build` first
-        //
-        // to a user who had just run exactly that. Advice naming an action
-        // already taken reads as the tool not working, which is how this
-        // was reported.
-        let root = scratch("closure-advice");
-        let exec = spec_with(&["jq"]);
-        install_image(&crate::layout::guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-        ));
-        let project_dir = crate::layout::project_guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-            &exec.closure_key(),
-        );
-        std::fs::create_dir_all(&project_dir).expect("dirs");
-        std::fs::write(
-            crate::closure::closure_record(&project_dir),
-            "/nix/store/abc-rachna-project-x\n",
-        )
-        .expect("record");
-
-        let (_, provenance) = Image::find_for(&root, &exec).expect("the base image boots");
-        assert_eq!(provenance, Provenance::ClosureBuiltButNoImage);
-        let warning = provenance.warning().expect("this case must warn");
-        assert!(
-            !warning.contains("rachna build"),
-            "do not re-suggest a command the user just ran: {warning}"
-        );
-        assert!(warning.contains("WITHOUT them"), "{warning}");
-        assert!(
-            warning.contains("not implemented yet"),
-            "say what is actually missing: {warning}"
-        );
-
-        // And WITHOUT the record it is the other state, with the other
-        // advice. The two must not collapse into one message.
-        std::fs::remove_file(crate::closure::closure_record(&project_dir)).expect("rm");
-        let (_, provenance) = Image::find_for(&root, &exec).expect("still boots");
-        assert_eq!(provenance, Provenance::BaseNotYetBuilt);
-        assert!(provenance
-            .warning()
-            .expect("must warn")
-            .contains("rachna build"));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_directory_holding_only_a_closure_record_is_not_an_image() {
-        // THE REGRESSION. `rachna build` writes `closure-path` into the
-        // project image directory, so that directory exists with no image
-        // in it. The first version of `find_for` tested `dir.is_dir()` and
-        // committed to it, which broke `rachna start` the moment `build`
-        // existed:
-        //
-        //   rachna: the guest image is incomplete:
-        //     …-35e97d38cf5431ea/Image is missing. Rebuild it:
-        //       ./ci/build-guest.sh
-        //
-        // Two things wrong at once: it reported a broken install for a
-        // directory nothing had built an image into, and the advice was
-        // unfollowable — `build-guest.sh` builds the BASE image and never
-        // populates a project directory.
-        let root = scratch("closure-only");
-        let exec = spec_with(&["jq"]);
-        install_image(&crate::layout::guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-        ));
-        let project_dir = crate::layout::project_guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-            &exec.closure_key(),
-        );
-        std::fs::create_dir_all(&project_dir).expect("dirs");
-        std::fs::write(
-            crate::closure::closure_record(&project_dir),
-            "/nix/store/abc-rachna-project-x\n",
-        )
-        .expect("record");
-
-        let (image, provenance) =
-            Image::find_for(&root, &exec).expect("a closure record is not a broken image");
-        // `ClosureBuiltButNoImage`, not `BaseNotYetBuilt`: the record IS
-        // present, and the two states carry different advice.
-        assert_eq!(provenance, Provenance::ClosureBuiltButNoImage);
-        assert!(
-            image.kernel.starts_with(crate::layout::guest_dir(
-                &root,
-                crate::layout::GUEST_VERSION,
-                host_arch()
-            )),
-            "must fall back to the BASE image: {:?}",
-            image.kernel
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn an_incomplete_project_image_is_an_error_not_a_quiet_fallback() {
-        // A directory that exists and is missing a file is a BROKEN install,
-        // not an absent one. Falling back would hide it, and the user would
-        // keep booting the base image wondering why their packages never
-        // appear.
-        let root = scratch("incomplete-project");
-        let exec = spec_with(&["nodejs_22"]);
-        install_image(&crate::layout::guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-        ));
-        let project_dir = crate::layout::project_guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-            &exec.closure_key(),
-        );
-        std::fs::create_dir_all(&project_dir).expect("dirs");
-        std::fs::write(project_dir.join("Image"), b"k").expect("k");
-        // initramfs.gz and root.img deliberately absent.
-
-        let error = Image::find_for(&root, &exec).expect_err("an incomplete image must be refused");
-        let text = error.to_string();
-        assert!(text.contains("initramfs.gz"), "{text}");
-        assert!(text.contains("incomplete"), "{text}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_service_alone_is_enough_to_need_a_project_image() {
-        // `services.postgres.enable` with no `environment.packages` still
-        // changes the closure, so `is_bare` must not look only at packages.
-        let root = scratch("service-only");
-        install_image(&crate::layout::guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-        ));
-        let exec = crate::exec::ExecSpec {
-            services: vec![crate::exec::Service {
-                name: "postgres".to_owned(),
-                enable: true,
-                port: Some(5432),
-            }],
-            ..crate::exec::ExecSpec::default()
-        };
-        assert!(!exec.is_bare());
-
-        let (_, provenance) = Image::find_for(&root, &exec).expect("falls back");
-        assert_eq!(
-            provenance,
-            Provenance::BaseNotYetBuilt,
-            "a declared service needs its own image too"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
     #[test]
     fn a_missing_image_names_the_script_that_builds_one() {
@@ -1774,7 +1018,10 @@ mod tests {
                 root: PathBuf::from("/tmp/root.img"),
                 state: PathBuf::from("/tmp/state.img"),
             },
-            false,
+            &Boot {
+                proxy: false,
+                packages: &[],
+            },
         );
         // THE WORKSPACE IS SHARED. Without it the environment cannot see
         // the project it exists to work on, which is `00` §1's premise.
@@ -1908,7 +1155,10 @@ mod tests {
                 root: PathBuf::from("/tmp/root.img"),
                 state: PathBuf::from("/tmp/state.img"),
             },
-            false,
+            &Boot {
+                proxy: false,
+                packages: &[],
+            },
         );
 
         // The workspace, plus the declared mount.
@@ -1983,7 +1233,10 @@ mod tests {
                 root: PathBuf::from("/tmp/root.img"),
                 state: PathBuf::from("/tmp/state.img"),
             },
-            false,
+            &Boot {
+                proxy: false,
+                packages: &[],
+            },
         );
         let declared = launch
             .shares
@@ -2030,7 +1283,10 @@ mod tests {
                 root: PathBuf::from("/tmp/root.img"),
                 state: PathBuf::from("/tmp/state.img"),
             },
-            false,
+            &Boot {
+                proxy: false,
+                packages: &[],
+            },
         );
         assert_eq!(
             launch.shares.len(),
@@ -2039,333 +1295,6 @@ mod tests {
             launch.shares
         );
         let _ = std::fs::remove_dir_all(&root_dir);
-    }
-
-    #[test]
-    fn each_project_gets_its_own_writable_root() {
-        // Two projects sharing one root image would corrupt each other's
-        // Postgres data directory. Copying is the correctness-first choice
-        // (`01` §3b); copy-on-write is a step-14 concern.
-        let root = scratch("provision");
-        let dir = crate::layout::guest_dir(&root, crate::layout::GUEST_VERSION, host_arch());
-        std::fs::create_dir_all(&dir).expect("dirs");
-        std::fs::write(dir.join("Image"), b"k").expect("k");
-        std::fs::write(dir.join("initramfs.gz"), b"i").expect("i");
-        std::fs::write(dir.join("root.img"), b"shared-root").expect("r");
-        let image = Image::find(&root).expect("found");
-
-        let first = crate::layout::ProjectId::new("first-0001").expect("id");
-        let second = crate::layout::ProjectId::new("second-0002").expect("id");
-        let first_root = provision_root(&image, &ProjectPaths::new(&root, &first)).expect("first");
-        let second_root =
-            provision_root(&image, &ProjectPaths::new(&root, &second)).expect("second");
-
-        assert_ne!(
-            first_root, second_root,
-            "two projects shared one root image"
-        );
-        assert_eq!(
-            std::fs::read(&first_root).expect("readable"),
-            b"shared-root",
-            "the copy does not match the source"
-        );
-
-        // And a second call does NOT re-copy: that would discard the
-        // project's state on every start, which is the opposite of `00`
-        // §7's persistence.
-        std::fs::write(&first_root, b"project-has-written-here").expect("write");
-        let again = provision_root(&image, &ProjectPaths::new(&root, &first)).expect("again");
-        assert_eq!(
-            std::fs::read(&again).expect("readable"),
-            b"project-has-written-here",
-            "starting again overwrote the project's own state"
-        );
-
-        // But a DIFFERENT image re-copies: after `rachna build` with new
-        // packages the image lives in a new directory, and booting the
-        // new kernel with the old root ran the previous entrypoint —
-        // measured on a real start.
-        let new_dir = crate::layout::project_guest_dir(
-            &root,
-            crate::layout::GUEST_VERSION,
-            host_arch(),
-            "newclosurekey",
-        );
-        std::fs::create_dir_all(&new_dir).expect("dirs");
-        std::fs::write(new_dir.join("Image"), b"k2").expect("k");
-        std::fs::write(new_dir.join("initramfs.gz"), b"i2").expect("i");
-        std::fs::write(new_dir.join("root.img"), b"new-root").expect("r");
-        let new_image = Image::in_dir(new_dir.clone()).expect("new image");
-        let refreshed =
-            provision_root(&new_image, &ProjectPaths::new(&root, &first)).expect("refresh");
-        assert_eq!(
-            std::fs::read(&refreshed).expect("readable"),
-            b"new-root",
-            "the project kept booting the previous image's root disk"
-        );
-
-        // And a REBUILD INTO THE SAME image directory (same closure key,
-        // new entrypoint) also re-copies — the stamp is not just the path.
-        std::fs::write(new_dir.join("root.img"), b"rebuilt-root").expect("r");
-        let rebuilt =
-            provision_root(&new_image, &ProjectPaths::new(&root, &first)).expect("rebuilt");
-        assert_eq!(
-            std::fs::read(&rebuilt).expect("readable"),
-            b"rebuilt-root",
-            "a rebuilt image in the same directory did not refresh the root"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn the_embedded_builder_copies_match_the_repo_files() {
-        // include_str! reads at compile time; this fails the build-time
-        // embedding if someone edits the script without a rebuild seeing
-        // it — the same drift-guard shape as the nixpkgs-rev test in
-        // layout.rs.
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        assert_eq!(
-            BUILD_GUEST_SH,
-            std::fs::read_to_string(root.join("ci/build-guest.sh")).expect("script"),
-            "embedded ci/build-guest.sh drifted from the repo copy"
-        );
-        assert_eq!(
-            AARCH64_INIT_SH,
-            std::fs::read_to_string(root.join("guest/aarch64-init.sh")).expect("init"),
-            "embedded guest/aarch64-init.sh drifted from the repo copy"
-        );
-        assert_eq!(
-            TODOS_JS,
-            std::fs::read_to_string(root.join("guest/todos.js")).expect("todos"),
-            "embedded guest/todos.js drifted from the repo copy"
-        );
-    }
-
-    #[test]
-    fn a_materialized_builder_keeps_the_layout_the_script_relative_refs_need() {
-        // The script resolves `$(dirname "$0")/../guest/aarch64-init.sh` and
-        // `…/todos.js`, so the temp layout must be `ci/` + `guest/`, not a
-        // flat dir. An installed binary that flattens it gets a script that
-        // cannot find its own init and fails three minutes into a boot.
-        let dir = scratch("builder");
-        let script = materialize_builder(&dir).expect("materialize");
-        assert!(script.ends_with("ci/build-guest.sh"));
-        assert_eq!(
-            std::fs::read_to_string(script.parent().expect("ci").join("build-guest.sh"))
-                .expect("script readable"),
-            BUILD_GUEST_SH
-        );
-        let guest = dir.join("guest");
-        assert!(
-            guest.join("aarch64-init.sh").is_file(),
-            "the script's ../guest/aarch64-init.sh must resolve"
-        );
-        assert!(
-            guest.join("todos.js").is_file(),
-            "the script's ../guest/todos.js must resolve"
-        );
-        // And the rendered init's agent path is the binary itself, matching
-        // the GUEST_AGENT_PATH the script substitutes.
-        assert!(BUILD_GUEST_SH.contains("GUEST_AGENT_PATH=/opt/rachna/rachna-guest-agent"));
-        assert!(AARCH64_INIT_SH.contains("@GUEST_AGENT@ all"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn builder_script_prefers_the_checkout_and_falls_back_to_the_embedded_copy() {
-        // In a test build CARGO_MANIFEST_DIR is the repo, so the dev path is
-        // taken; the materialized fallback is what an installed binary hits
-        // (its CARGO_MANIFEST_DIR is a CI runner path that does not exist).
-        let script = builder_script().expect("script");
-        assert!(script.path().is_file());
-        assert!(
-            script.materialized.is_none(),
-            "a source checkout must use the repo script, not a temp copy"
-        );
-    }
-
-    #[test]
-    fn dropping_a_materialized_builder_removes_its_temp_dir() {
-        // The temp dir holds the only copy of the builder script for an
-        // installed binary; leaking it per `rachna build` would litter
-        // TMPDIR. (A surviving cargo-mutants mutant here — drop replaced
-        // with () — is what this test exists to kill.)
-        let dir = scratch("builder-drop");
-        let script_path = materialize_builder(&dir).expect("materialize");
-        let builder = BuilderScript {
-            path: script_path,
-            materialized: Some(dir.clone()),
-        };
-        assert!(dir.is_dir());
-        drop(builder);
-        assert!(!dir.is_dir(), "the materialised builder dir survived Drop");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn build_error_messages_name_the_stage_and_the_cause() {
-        // A Display impl that prints nothing would make every build failure
-        // read as an empty `rachna: ` line; the mutation sweep found exactly
-        // that mutant (fmt -> Ok(default)) surviving.
-        let cases: Vec<(BuildError, &str)> = vec![
-            (
-                BuildError::Pin {
-                    stderr: "dns failed".into(),
-                },
-                "pinned nixpkgs",
-            ),
-            (
-                BuildError::Plan(crate::closure::PlanError::Bare),
-                "no packages",
-            ),
-            (
-                BuildError::WouldCompile(vec!["jq-1.8.2".into()]),
-                "jq-1.8.2",
-            ),
-            (
-                BuildError::WouldCompile(vec!["jq-1.8.2".into()]),
-                "does not compile",
-            ),
-            (
-                BuildError::Build {
-                    stderr: "out of disk".into(),
-                },
-                "out of disk",
-            ),
-            (BuildError::NoStorePath, "no store path"),
-            (
-                BuildError::Assemble {
-                    why: "exit 1".into(),
-                },
-                "assembly failed",
-            ),
-            (
-                BuildError::StillMissing {
-                    dir: PathBuf::from("/tmp/x"),
-                },
-                "/tmp/x",
-            ),
-            (
-                BuildError::Io(std::io::Error::other("io broke")),
-                "io broke",
-            ),
-        ];
-        for (error, needle) in cases {
-            let text = error.to_string();
-            assert!(!text.is_empty(), "{error:?} printed nothing");
-            assert!(
-                text.contains(needle),
-                "{error:?} -> {text:?} lacks {needle:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_prebuilt_agent_is_found_under_libexec_only_when_present() {
-        let root = scratch("agent");
-        let script = builder_script().expect("script");
-        assert_eq!(
-            script.prebuilt_agent(&root),
-            None,
-            "no libexec dir means no agent, not an error"
-        );
-        let libexec = root.join("libexec");
-        std::fs::create_dir_all(&libexec).expect("libexec");
-        let agent = libexec.join(format!("rachna-guest-agent-{}", host_arch()));
-        std::fs::write(&agent, b"ELF").expect("agent");
-        assert_eq!(script.prebuilt_agent(&root), Some(agent));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    fn nix_output(ok: bool, stdout: &str, stderr: &str) -> crate::closure::NixOutput {
-        crate::closure::NixOutput {
-            ok,
-            stdout: stdout.to_owned(),
-            stderr: stderr.to_owned(),
-        }
-    }
-
-    #[test]
-    fn pin_resolution_needs_a_successful_non_empty_output() {
-        // Kills the `usable_output(…)` guard mutants at the old call site:
-        // `true` accepts a failed/empty eval, `false` rejects a good one.
-        let good = pin_from_output(nix_output(true, "/nix/store/abc-nixpkgs\n", ""));
-        assert_eq!(good.expect("ok"), PathBuf::from("/nix/store/abc-nixpkgs"));
-        assert!(matches!(
-            pin_from_output(nix_output(false, "", "boom")),
-            Err(BuildError::Pin { .. })
-        ));
-        assert!(matches!(
-            pin_from_output(nix_output(true, "  \n", "")),
-            Err(BuildError::Pin { .. })
-        ));
-    }
-
-    #[test]
-    fn the_dry_run_precheck_rejects_anything_that_would_compile() {
-        // Kills `delete !` on `!to_compile.is_empty()`.
-        assert!(require_nothing_to_compile(vec![]).is_ok());
-        assert!(matches!(
-            require_nothing_to_compile(vec!["hello".to_owned()]),
-            Err(BuildError::WouldCompile(_))
-        ));
-    }
-
-    #[test]
-    fn a_failed_build_reports_its_stderr() {
-        // Kills the `output.ok` match-guard mutants.
-        assert!(build_output(nix_output(true, "/nix/store/x", "")).is_ok());
-        assert!(matches!(
-            build_output(nix_output(false, "", "error: nope")),
-            Err(BuildError::Build { .. })
-        ));
-    }
-
-    #[test]
-    fn store_paths_skip_man_doc_and_blank_lines() {
-        // Kills the filter mutants (`!`, `&&` in the -man/-doc filter).
-        let paths = store_paths_from_stdout(
-            "\n/nix/store/a-hello\n/nix/store/b-hello-man\n/nix/store/c-hello-doc\n\n",
-        );
-        assert_eq!(paths, vec!["/nix/store/a-hello"]);
-    }
-
-    #[test]
-    fn the_dev_entrypoint_wins_over_others() {
-        // Kills `name == "dev"` flipped to `!=`.
-        let with = |entrypoints: Vec<(&str, &str)>| crate::exec::ExecSpec {
-            entrypoints: entrypoints
-                .into_iter()
-                .map(|(n, c)| (n.to_owned(), c.to_owned()))
-                .collect(),
-            ..crate::exec::ExecSpec::default()
-        };
-        assert_eq!(
-            dev_entrypoint(&with(vec![("serve", "serve.sh"), ("dev", "dev.sh")])),
-            "dev.sh"
-        );
-        assert_eq!(
-            dev_entrypoint(&with(vec![("serve", "serve.sh")])),
-            "serve.sh"
-        );
-        assert_eq!(dev_entrypoint(&with(vec![])), "");
-    }
-
-    #[test]
-    fn the_assemble_status_must_be_success() {
-        // Kills the `status.success()` guard mutants. ExitStatus cannot be
-        // constructed, so real one-shot commands provide it.
-        let ok = std::process::Command::new("true")
-            .status()
-            .expect("true runs");
-        let bad = std::process::Command::new("false")
-            .status()
-            .expect("false runs");
-        assert!(check_assemble(ok).is_ok());
-        assert!(matches!(
-            check_assemble(bad),
-            Err(BuildError::Assemble { .. })
-        ));
     }
 
     #[cfg(unix)]
@@ -2463,7 +1392,10 @@ mod tests {
                 root: PathBuf::from("/tmp/root.img"),
                 state: PathBuf::from("/tmp/state.img"),
             },
-            false,
+            &Boot {
+                proxy: false,
+                packages: &[],
+            },
         );
         assert!(
             launch

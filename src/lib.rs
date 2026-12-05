@@ -212,9 +212,8 @@ mod json_limits {
 pub mod backend;
 pub mod boot;
 pub mod cli;
-pub mod closure;
 pub mod config;
-pub mod eval;
+pub mod nixparse;
 pub mod protocol;
 pub mod reload;
 pub mod remote;

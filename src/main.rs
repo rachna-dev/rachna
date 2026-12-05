@@ -66,7 +66,6 @@ fn run(command: Command) -> ExitCode {
         Command::Resume { name } => commands::resume(name.as_deref()),
         Command::Snapshots => commands::snapshots(),
         Command::Status => commands::status(),
-        Command::Build => commands::build(),
         Command::Exec { command } => commands::exec(&command),
         Command::Run { name } => commands::run(&name),
         // Everything below still needs work that has not landed. Naming them
@@ -209,7 +208,6 @@ mod commands {
             project,
             // The pinned guest. Not yet fetched — `21` §2.1a is the
             // supply-chain story — so this is the local checkout.
-            nixpkgs: PathBuf::from("<nixpkgs>"),
             // `decide::Capabilities` — which policy categories this
             // backend cannot enforce. Everything is enforceable until a
             // measured gap says otherwise, and `tap` below carries the one
@@ -363,8 +361,8 @@ mod commands {
             "  # Nix checks them against the pinned revision — not Rachna.\n",
             "  # Declaring none gives you the base guest: busybox plus the\n",
             "  # rachna agent, nothing else. Tools come from THIS list —\n",
-            "  # e.g. [ \"devenv\" \"git\" \"ripgrep\" \"fzf\" ] — fetched host-side\n",
-            "  # into a project image by `rachna build`.\n",
+            "  # e.g. [ \"devenv\" \"git\" \"ripgrep\" \"fzf\" ] — installed INSIDE\n",
+            "  # the guest at boot by its own nix (via the proxy below).\n",
             "  environment.packages = [ ];\n",
             "\n",
             "  # What it is ALLOWED to do. `none` = no network device at all\n",
@@ -880,17 +878,8 @@ mod commands {
         supervise: bool,
         proxy: bool,
     ) -> ExitCode {
-        // BUILT HERE, IN THE PARENT, BEFORE ANY FORK — so the fetch and
-        // assembly logs stream to the user's terminal instead of landing
-        // only in `supervisor.log`, which is where a post-fork build's
-        // output goes and why a first `start` used to look like a hang.
-        // The supervisor's own `ensure_image` (in `launch_approved`) then
-        // finds the image present and returns instantly — a `Provenance`
-        // lookup is a filesystem check, so asking twice is cheap.
-        //
-        // ONLY when this process is about to fork: under `--supervise` the
-        // supervisor IS this process, and building in both places would
-        // print the logs twice.
+        // The image check runs in the parent before any fork so a missing
+        // image is reported on the terminal, not buried in supervisor.log.
         #[cfg(target_os = "macos")]
         if !supervise {
             if let Err(error) = run::ensure_image(context, policy, exec) {
@@ -976,12 +965,10 @@ mod commands {
         use rachna::backend::macos_vm::Guest;
         use rachna::boot::{launch_for, provision_root, provision_state};
 
-        // `ensure_image`, which is `find_for` plus an auto-build: a project
-        // declaring `environment.packages` whose image is not built yet gets
-        // it built NOW, host-side, under a lock — booting the base image
-        // without the declared packages would be the silent downgrade
-        // `idea.md` §16.2 forbids. A bare spec gets the shared base, which is
-        // the common case and never builds.
+        // `ensure_image` is now just `Image::find`: there is ONE guest image,
+        // and `environment.packages` are installed INSIDE the guest at boot
+        // (cmdline `rachna.packages=…`), so no host-side build ever happens
+        // and no nix is needed on the host.
         let image = match run::ensure_image(context, policy, exec) {
             Ok(image) => image,
             Err(error) => return report(&error),
@@ -1013,7 +1000,10 @@ mod commands {
             &context.project_dir,
             &context.home,
             rachna::boot::Volumes { root, state },
-            proxy,
+            &rachna::boot::Boot {
+                proxy,
+                packages: &exec.packages,
+            },
         );
         // THE EXCLUSION CHECK, before anything is mounted.
         //
@@ -2119,62 +2109,6 @@ mod commands {
     const RESUME_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 
     /// `rachna snapshots`.
-    /// `rachna build` — build this project's package closure, host-side.
-    ///
-    /// # Why this is a command and not part of `start`
-    ///
-    /// A first build is a several-hundred-megabyte download. `00` §3.10c's
-    /// principle is that a user is told what is about to happen rather than
-    /// discovering it mid-launch, and the same reasoning applies: `start`
-    /// warns that packages are missing and names this command, rather than
-    /// quietly spending ten minutes on the network.
-    ///
-    /// # Why the host builds and not the guest
-    ///
-    /// `26` §6b measured `devenv shell` inside the real guest: devenv 2.4.0
-    /// and nix 2.34.8 are both present and working, and it fails at its
-    /// first step — locking `github:cachix/devenv` — because
-    /// `substituters = mkForce []` and deny-by-default networking mean the
-    /// guest can fetch nothing. That is `19` §3's rule working: a guest
-    /// able to fetch its own packages escapes both the reproducibility
-    /// contract and the network policy.
-    pub(crate) fn build() -> ExitCode {
-        let context = match context() {
-            Ok(context) => context,
-            Err(why) => {
-                eprintln!("rachna: {why}");
-                return ExitCode::from(FAILED);
-            }
-        };
-
-        let (policy, exec) = match run::evaluate_both(&context) {
-            Ok(both) => both,
-            Err(error) => return report(&error),
-        };
-
-        if exec.is_bare() {
-            // Not a failure: the shared base image is the right one.
-            println!("{}", rachna::closure::PlanError::Bare);
-            return ExitCode::from(OK);
-        }
-
-        // The whole build lives in the library (`boot::build_project_image`)
-        // so `start`'s auto-build runs the SAME code — two copies would
-        // diverge on the measured details (dry-run refusal, -man dropping,
-        // the embedded builder script).
-        match rachna::boot::build_project_image(&context.rachna_root, &exec, &policy) {
-            Ok(_) => {
-                println!();
-                println!("`rachna start` now boots THIS image, with your packages.");
-                ExitCode::from(OK)
-            }
-            Err(error) => {
-                eprintln!("rachna: {error}");
-                ExitCode::from(FAILED)
-            }
-        }
-    }
-
     pub(crate) fn snapshots() -> ExitCode {
         let context = match context() {
             Ok(context) => context,
@@ -2416,9 +2350,7 @@ mod commands {
             | StartError::Evaluation { .. }
             | StartError::Store { .. }
             | StartError::Supervise(_)
-            | StartError::Boot(_)
-            | StartError::Build(_)
-            | StartError::BuildWait { .. } => ExitCode::from(FAILED),
+            | StartError::Boot(_) => ExitCode::from(FAILED),
         }
     }
 

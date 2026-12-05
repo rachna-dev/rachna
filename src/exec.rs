@@ -52,8 +52,7 @@ pub struct ExecSpec {
     /// nixpkgs attribute paths, in the order written.
     ///
     /// Order is preserved rather than sorted, so `rachna config inspect`
-    /// shows the user their own list back. [`ExecSpec::closure_key`] sorts
-    /// for hashing, so order does not change the image identity.
+    /// shows the user their own list back.
     pub packages: Vec<String>,
     /// Environment variables for the project's processes.
     ///
@@ -98,15 +97,6 @@ pub struct Service {
 }
 
 impl ExecSpec {
-    /// Whether this spec asks for anything beyond the base guest.
-    ///
-    /// An empty spec can reuse the shipped image; a non-empty one needs a
-    /// project-specific build.
-    #[must_use]
-    pub fn is_bare(&self) -> bool {
-        self.packages.is_empty() && self.services.is_empty()
-    }
-
     /// The declared variables as `NAME=value` lines, the exact text the
     /// guest's init writes to `/etc/rachna-variables` and sources.
     ///
@@ -137,102 +127,6 @@ impl ExecSpec {
             .map(|(name, _)| name.as_str())
             .collect()
     }
-
-    /// The identity of the guest image this spec requires.
-    ///
-    /// Two projects declaring the same packages share one built image, so
-    /// the second `rachna start` is a cache hit. That is what keeps a
-    /// per-project build invisible: `06` §27's closures are **fetched from a
-    /// binary cache, never compiled**, so the cost of a hit is a lookup.
-    ///
-    /// # What goes in, and what deliberately does not
-    ///
-    /// Packages and services go in: they change the closure. Entrypoints and
-    /// variables do **not** — they are read at run time, so changing
-    /// `NODE_ENV` must not invalidate a built image. `reload.rs` classifies
-    /// those as live changes, and this function has to agree with that or a
-    /// live change would trigger a rebuild anyway.
-    ///
-    /// Sorted before hashing, so declaration order does not fork the cache.
-    /// # Why packages and services are hashed as separate fields
-    ///
-    /// A first version put both in one flat list, with services spelled
-    /// `service:<name>:<enable>:<port>`. A test asserting that a package
-    /// cannot be confused with a service **failed**: a package literally
-    /// named `service:redis:true:-` produced the same key as the service
-    /// `redis`, because nothing stopped a package name from spelling a
-    /// service record. That is a cache collision between two different
-    /// specs — the wrong guest image, silently.
-    ///
-    /// Prefix conventions do not fix it, because a package name is an
-    /// arbitrary string and any prefix is a string a package could have.
-    /// So the two sets are hashed as **length-prefixed fields**: the digest
-    /// absorbs each set's element count before its contents, and no
-    /// arrangement of one set can imitate the other.
-    #[must_use]
-    pub fn closure_key(&self) -> String {
-        let mut packages = self.packages.clone();
-        packages.sort();
-        packages.dedup();
-
-        // Disabled services are still part of the key: `enable = false` and
-        // absent are the same closure today, but saying so explicitly means
-        // a toggle cannot silently reuse the wrong image if the guest build
-        // ever makes them differ.
-        let mut services: Vec<String> = self
-            .services
-            .iter()
-            .map(|service| {
-                format!(
-                    "{}{UNIT}{}{UNIT}{}",
-                    service.name,
-                    service.enable,
-                    service
-                        .port
-                        .map_or_else(|| "-".to_owned(), |p| p.to_string())
-                )
-            })
-            .collect();
-        services.sort();
-        services.dedup();
-
-        let mut canonical = String::new();
-        for set in [&packages, &services] {
-            // The COUNT, then each element with its own length. A field
-            // whose contents cannot be mistaken for a field boundary is
-            // what makes the two sets unambiguous regardless of what a
-            // package is called.
-            canonical.push_str(&format!("{}{RECORD}", set.len()));
-            for element in set {
-                canonical.push_str(&format!("{}:{element}{RECORD}", element.len()));
-            }
-        }
-        format!("{:016x}", fnv1a(&canonical))
-    }
-}
-
-/// ASCII unit separator: between a service's own fields.
-const UNIT: char = '\u{1f}';
-/// ASCII record separator: between elements of a hashed set.
-const RECORD: char = '\u{1e}';
-
-/// FNV-1a over the spec's canonical form.
-///
-/// Not a cryptographic hash and not required to be: this names a cache
-/// entry, and the inputs come from a config the user wrote. A collision
-/// would mean reusing another project's image, so the width matters —
-/// 64 bits over a handful of package names is far past birthday-collision
-/// range for one machine's cache.
-///
-/// Matches `main.rs`'s `path_hash` rather than introducing a second hash
-/// with different constants.
-fn fnv1a(text: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 /// The keys an [`ExecSpec`] is built from.
@@ -628,22 +522,6 @@ mod tests {
     }
 
     #[test]
-    fn a_spec_with_packages_needs_its_own_image() {
-        let exec = spec(&with(r#""environment": { "packages": ["jq"] }"#));
-        assert!(!exec.is_bare(), "a spec with packages needs its own image");
-    }
-
-    #[test]
-    fn an_empty_config_is_valid_and_asks_for_the_shipped_image() {
-        // `19` §4.5's property: an empty `rachna.nix` is valid. You get the
-        // base guest, which is a useful environment rather than an error —
-        // and `is_bare` is what lets `start` skip a build entirely.
-        let exec = spec(&format!("{{ {BASE} }}"));
-        assert_eq!(exec, ExecSpec::default());
-        assert!(exec.is_bare());
-    }
-
-    #[test]
     fn declaring_packages_is_not_an_unknown_option() {
         // The `resources` defect, which `19` §2.1 documented and the parser
         // rejected: a rachna.nix copied out of the document failed with
@@ -826,16 +704,6 @@ mod tests {
     // ---- services -------------------------------------------------------
 
     #[test]
-    fn a_service_written_at_all_is_enabled() {
-        // `services.postgres = {}` means enabled: writing it is the request.
-        // `enable = false` is how you keep the declaration and turn it off.
-        let exec = spec(&with(r#""services": { "postgres": {} }"#));
-        assert!(exec.services[0].enable);
-        assert_eq!(exec.services[0].port, None);
-        assert!(!exec.is_bare(), "a service needs a built image too");
-    }
-
-    #[test]
     fn a_disabled_service_is_kept_rather_than_dropped() {
         // Kept so `config inspect` can show it and so the closure key
         // distinguishes it — dropping it would make `enable = false`
@@ -920,130 +788,6 @@ mod tests {
     }
 
     // ---- the closure key: what names a built image ----------------------
-
-    #[test]
-    fn the_same_packages_in_a_different_order_are_one_image() {
-        // The cache-hit property. Two projects declaring the same packages
-        // share one built image, which is what keeps a per-project build
-        // invisible: `06` §27's closures are FETCHED, never compiled, so a
-        // hit costs a lookup.
-        let one = spec(&with(
-            r#""environment": { "packages": ["nodejs_22", "postgresql_16"] }"#,
-        ));
-        let other = spec(&with(
-            r#""environment": { "packages": ["postgresql_16", "nodejs_22"] }"#,
-        ));
-        assert_ne!(one.packages, other.packages, "order IS preserved");
-        assert_eq!(
-            one.closure_key(),
-            other.closure_key(),
-            "but it must not fork the image cache"
-        );
-    }
-
-    #[test]
-    fn different_packages_are_different_images() {
-        let one = spec(&with(r#""environment": { "packages": ["nodejs_22"] }"#));
-        let other = spec(&with(r#""environment": { "packages": ["nodejs_20"] }"#));
-        assert_ne!(one.closure_key(), other.closure_key());
-    }
-
-    #[test]
-    fn adding_a_package_changes_the_image() {
-        let one = spec(&with(r#""environment": { "packages": ["nodejs_22"] }"#));
-        let other = spec(&with(
-            r#""environment": { "packages": ["nodejs_22", "postgresql_16"] }"#,
-        ));
-        assert_ne!(one.closure_key(), other.closure_key());
-    }
-
-    #[test]
-    fn changing_an_environment_variable_does_not_rebuild() {
-        // THE property that makes this key agree with `reload.rs`: variables
-        // are read at run time, so `NODE_ENV` is a LIVE change. A key that
-        // included them would force a rebuild for an edit the reload
-        // classifier calls live, and the two would disagree.
-        let one = spec(&with(
-            r#""environment": { "packages": ["nodejs_22"],
-                                "variables": { "NODE_ENV": "development" } }"#,
-        ));
-        let other = spec(&with(
-            r#""environment": { "packages": ["nodejs_22"],
-                                "variables": { "NODE_ENV": "production" } }"#,
-        ));
-        assert_ne!(one.variables, other.variables);
-        assert_eq!(one.closure_key(), other.closure_key());
-    }
-
-    #[test]
-    fn changing_an_entrypoint_does_not_rebuild() {
-        let one = spec(&with(r#""entrypoints": { "dev": "npm run dev" }"#));
-        let other = spec(&with(r#""entrypoints": { "dev": "npm start" }"#));
-        assert_ne!(one.entrypoints, other.entrypoints);
-        assert_eq!(one.closure_key(), other.closure_key());
-    }
-
-    #[test]
-    fn a_service_is_part_of_the_image_identity() {
-        let bare = spec(&format!("{{ {BASE} }}"));
-        let with_redis = spec(&with(r#""services": { "redis": { "enable": true } }"#));
-        assert_ne!(bare.closure_key(), with_redis.closure_key());
-    }
-
-    #[test]
-    fn toggling_a_service_changes_the_image_identity() {
-        let on = spec(&with(r#""services": { "redis": { "enable": true } }"#));
-        let off = spec(&with(r#""services": { "redis": { "enable": false } }"#));
-        assert_ne!(
-            on.closure_key(),
-            off.closure_key(),
-            "an enable toggle must not silently reuse the other image"
-        );
-    }
-
-    #[test]
-    fn a_service_port_changes_the_image_identity() {
-        let one = spec(&with(r#""services": { "postgres": { "port": 5432 } }"#));
-        let other = spec(&with(r#""services": { "postgres": { "port": 5433 } }"#));
-        assert_ne!(one.closure_key(), other.closure_key());
-    }
-
-    #[test]
-    fn a_package_cannot_be_confused_with_a_service_of_the_same_name() {
-        // The key joins its parts, so a separator that could appear in a
-        // package name would let two different specs collide. `service:`
-        // prefixing plus a unit separator is what prevents it; this asserts
-        // the property rather than the spelling.
-        let as_package = spec(&with(
-            r#""environment": { "packages": ["service:redis:true:-"] }"#,
-        ));
-        let as_service = spec(&with(r#""services": { "redis": { "enable": true } }"#));
-        assert_ne!(as_package.closure_key(), as_service.closure_key());
-    }
-
-    #[test]
-    fn the_closure_key_is_stable_across_runs() {
-        // A key that changed between invocations would miss the cache every
-        // time, which is the whole cost this is meant to avoid. Pinned to a
-        // literal so a change to the hash function is a deliberate edit —
-        // it invalidates every cached image on every machine.
-        let exec = spec(&with(
-            r#""environment": { "packages": ["nodejs_22", "postgresql_16"] }"#,
-        ));
-        assert_eq!(exec.closure_key(), exec.closure_key());
-        assert_eq!(exec.closure_key().len(), 16, "a fixed-width hex name");
-        assert_eq!(exec.closure_key(), "116ba4d9fa0cb05e");
-    }
-
-    #[test]
-    fn an_empty_spec_still_has_a_key() {
-        // `is_bare` decides whether to build; the key must not panic or
-        // collide with a real spec if something asks anyway.
-        let bare = ExecSpec::default();
-        assert_eq!(bare.closure_key().len(), 16);
-        let one = spec(&with(r#""environment": { "packages": ["jq"] }"#));
-        assert_ne!(bare.closure_key(), one.closure_key());
-    }
 
     // ---- both halves come back together ---------------------------------
 
