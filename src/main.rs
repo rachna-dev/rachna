@@ -20,15 +20,6 @@ use std::process::ExitCode;
 const OK: u8 = 0;
 /// The invocation could not be understood.
 const USAGE: u8 = 64;
-/// Something this build cannot do yet.
-///
-/// A real exit code rather than a panic: a user on a half-built tool should
-/// get a sentence, and `todo!()` would give them a backtrace. Only the
-/// non-macOS launch stub uses it (macOS has no unimplemented verb left), so
-/// it is compiled there only — an unused constant fails the gate.
-#[cfg(not(target_os = "macos"))]
-const UNIMPLEMENTED: u8 = 70;
-
 // Reserved, deliberately not defined yet: a `DENIED` code for "the command
 // ran and the policy refused something" (`00` §3.3), distinct from USAGE so a
 // script can tell "you asked wrongly" from "the policy refused". It arrives
