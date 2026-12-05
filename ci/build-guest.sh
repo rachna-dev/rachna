@@ -91,13 +91,10 @@ if [ -n "$RACHNA_DEMO" ]; then
   RACHNA_PACKAGES="$RACHNA_PACKAGES nodejs_22 postgresql_16"
 fi
 
-# THE PROJECT'S CLOSURE, already built on the host.
-#
-# `rachna build` evaluates `environment.packages` into one `buildEnv` store
-# path (`src/closure.rs`) and records it. Given that path here, its whole
-# closure is copied into the image and its `bin` goes on the guest's PATH —
-# which is the step that was missing between "a closure exists on disk" and
-# "a project can run".
+# AN OPTIONAL EXTRA CLOSURE (demo/manual use). Rachna itself never sets
+# this: `environment.packages` are installed INSIDE the guest at boot.
+# Given a store path here, its whole closure is copied into the image and
+# its `bin` goes on the guest's PATH.
 #
 # A PATH rather than a package list, because the host has already done the
 # evaluation: `19` §3 forbids the guest fetching anything, and re-deriving
@@ -239,11 +236,8 @@ test -x "$GUEST_E2FS/bin/mke2fs" || { echo "no mke2fs in $GUEST_E2FS" >&2; exit 
 # The cross rustc is itself a prebuilt host binary, so this runs on a Mac
 # with no Linux builder.
 #
-# BUT an INSTALLED rachna binary has no source checkout, so `rachna build`
-# passes a PREBUILT agent (published as a per-arch release asset and
-# installed to ~/.rachna/libexec/) via RACHNA_GUEST_AGENT. The agent is a
-# static musl binary, so it needs no closure copied beside it — which is
-# also why the prebuilt path skips the store-path handling below.
+# A prebuilt agent can be passed via RACHNA_GUEST_AGENT (CI does this). The
+# agent is a static musl binary, so it needs no closure copied beside it.
 if [ -n "${RACHNA_GUEST_AGENT:-}" ]; then
   test -x "$RACHNA_GUEST_AGENT" || {
     echo "RACHNA_GUEST_AGENT is not an executable: $RACHNA_GUEST_AGENT" >&2
@@ -400,7 +394,6 @@ test -f "$ROOT/lib/modules/$(basename "$MODULES/lib/modules"/*)/kernel/fs/fuse/v
 for one in $RACHNA_CLOSURE; do
   test -d "$one" || {
     echo "RACHNA_CLOSURE names something that is not a directory: $one" >&2
-    echo "run \`rachna build\` first; it prints the paths it fetched" >&2
     exit 1
   }
 done

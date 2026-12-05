@@ -2,11 +2,9 @@
 # The guest's init. Real services: Postgres, then a Node app on top.
 # THE PROJECT'S PACKAGES ON PATH, ahead of the base toolchain.
 #
-# `@CLOSURE@` is the store path `rachna build` produced from
-# `environment.packages` — one `buildEnv` with a merged `bin/`. Substituted
-# at image-build time, because the guest has no way to learn it otherwise:
-# `19` §3 forbids the guest fetching anything, so the host decides what is
-# in here and tells the guest by putting it in the image.
+# `@CLOSURE@` is an optional store path with a merged `bin/`, substituted at
+# image-build time (demo/manual use only — `environment.packages` are
+# installed in-guest at boot instead).
 #
 # FIRST on PATH, so a project declaring `nodejs_22` gets that node rather
 # than whatever the base image happens to ship. The base toolchain stays

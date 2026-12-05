@@ -141,60 +141,14 @@ jobs:
           echo "GUEST_ARCHIVE=$name" >> "$GITHUB_ENV"
           echo "GUEST_VERSION_NAME=$version" >> "$GITHUB_ENV"
 
-      # THE GUEST AGENT AS A STANDALONE ASSET. `ci/build-guest.sh` normally
-      # cross-compiles it from the source checkout, but an INSTALLED rachna
-      # binary has no checkout, so `rachna build` (project images from
-      # `environment.packages`) needs a prebuilt agent per arch — installed
-      # to ~/.rachna/libexec/ by ci/install.sh. Same nix expression the
-      # image build uses, so the two cannot drift.
-      - name: build the guest agent for installed binaries
-        run: |
-          agent=$(ARCH=${{ matrix.arch }} nix build --impure --no-link \
-            --print-out-paths -f guest/build-agent.nix)
-          test -x "$agent/bin/rachna-guest-agent" \
-            || { echo "no agent binary in $agent" >&2; exit 1; }
-          name="rachna-guest-agent-$GUEST_VERSION_NAME-${{ matrix.arch }}"
-          install -m 0755 "$agent/bin/rachna-guest-agent" "$name"
-          shasum -a 256 "$name" > "$name.sha256"
-          ls -la "$name"
-          echo "AGENT_ASSET=$name" >> "$GITHUB_ENV"
-
       - uses: actions/upload-artifact@v4
         with:
           name: rachna-guest-${{ matrix.arch }}
           path: |
             ${{ env.GUEST_ARCHIVE }}
             ${{ env.GUEST_ARCHIVE }}.sha256
-            ${{ env.AGENT_ASSET }}
-            ${{ env.AGENT_ASSET }}.sha256
           retention-days: 14
 
-  # THE REAL GUEST, which cannot be built on a Mac and can be built here.
-  #
-  # `guest/guest.nix` is the NixOS system Rachna is designed around —
-  # systemd, declared services, devenv in the image. Building it wants 240
-  # derivations for aarch64-linux, which an aarch64-darwin host refuses by
-  # platform policy (nix will not run a Linux derivation on Darwin even when
-  # the work is writing a text file). That is why `ci/build-guest.sh` exists
-  # and assembles a stand-in by substitution instead.
-  #
-  # A NATIVE ARM LINUX RUNNER has no such problem, and GitHub now provides
-  # one. So the blocker was only ever local — stated as a platform limit for
-  # most of this project's life, and never actually tried in CI.
-  #
-  # It builds `vz-image`, NOT `boot-bundle`. Both exist and they are
-  # different shapes on purpose: `boot-bundle` is for Cloud Hypervisor,
-  # which needs a PVH-capable ELF extracted from the bzImage nixpkgs ships
-  # (`05` §4.4), while Apple's `VZLinuxBootLoader` takes the kernel AS
-  # SHIPPED. `vz-image` also names its files `Image`/`initramfs.gz`/
-  # `root.img`, which is a CONTRACT with `boot.rs`'s `Image::find` — it
-  # looks for exactly those three in one version-named directory. The old
-  # version of this job built `boot-bundle` and would have produced an
-  # image `rachna start` reports as "incomplete" even on success.
-  #
-  # It also UPLOADS what it built. The old version ran `nix build` twice
-  # and threw the result away, so a green run shipped nothing — proving the
-  # build works is not the same as producing an image a user can download.
   release:
     name: publish the release
     # The release and guest workflows BOTH publish to the same tag's
@@ -235,7 +189,6 @@ jobs:
           files: |
             rachna-guest-*.tar.gz
             rachna-guest-*.tar.gz.sha256
-            rachna-guest-agent-*
           body: |
             Guest images for Rachna.
 

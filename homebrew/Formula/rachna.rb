@@ -11,26 +11,22 @@
 class Rachna < Formula
   desc "One isolated Linux microVM per project, configured by rachna.nix"
   homepage "https://github.com/rachna-dev/rachna"
-  version "0.1.5"
+  version "0.1.6"
   license "MIT"
 
   GUEST_VERSION = "26.11-3181085"
 
   on_arm do
     url "https://github.com/rachna-dev/rachna/releases/download/v#{version}/rachna-aarch64-apple-darwin.tar.gz"
-    sha256 "3c91625d54568b02a98b335e2f5c6043ff47ffe5e6439e0f70333fd8704ec76d"
+    sha256 "8a5d26795a2423282690ec1fea5f4d43991ccaaa38b0cb562476cf11ba0ccad0"
 
     resource "guest" do
       url "https://github.com/rachna-dev/rachna/releases/download/v#{version}/rachna-guest-#{GUEST_VERSION}-aarch64.tar.gz"
-      sha256 "c4da7e8b4915b072f0deb1d9e1f3b2cb088901926d3dd4d58356012b0dee58ef"
+      sha256 "005efb1ddb6ea78e71df1760ffa7a1705cc5e25ff87276f4f88f7dd5e1a6fb89"
     end
 
-    # The prebuilt guest agent, so `rachna build` (project images from
-    # `environment.packages`) works without a source checkout.
-    resource "agent" do
-      url "https://github.com/rachna-dev/rachna/releases/download/v#{version}/rachna-guest-agent-#{GUEST_VERSION}-aarch64"
-      sha256 "10354c099580da25fe8d143cf8d8e83e062bf93a096a899ee31ec4f3b59a49c9"
-    end
+    # The single guest image carries the agent and nix inside it; there is
+    # no separate agent asset and no host-side build step anymore.
   end
 
   on_intel do
@@ -54,17 +50,6 @@ class Rachna < Formula
       # verify against the published SHA256SUMS shipped inside the tarball
       system "shasum", "-a", "256", "-c", "SHA256SUMS"
       cp %w[Image initramfs.gz root.img SHA256SUMS], guest_dir
-    end
-
-    # The agent goes where `rachna build` looks for it:
-    # ~/.rachna/libexec/rachna-guest-agent-<arch>
-    agent_dir = Pathname.new(Dir.home)/".rachna/libexec"
-    unless (agent_dir/"rachna-guest-agent-aarch64").exist?
-      resource("agent").stage do
-        agent_dir.mkpath
-        cp "rachna-guest-agent-#{GUEST_VERSION}-aarch64",
-           agent_dir/"rachna-guest-agent-aarch64"
-      end
     end
   end
 
