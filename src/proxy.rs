@@ -257,6 +257,60 @@ mod tests {
     }
 
     #[test]
+    fn a_literal_ip_is_refused_as_a_bypass_not_just_unmatched() {
+        // The reason is the product here: an allowlist that reports a dialled
+        // IP as "no matching grant" invites the user to add the IP to the
+        // list, which is exactly the bypass (02 §7). It must be named
+        // DirectAddressBypass so the refusal explains itself.
+        let policy = policy_with("cache.nixos.org", 443);
+        let literal = decide_connect(&policy, "93.184.216.34", 443);
+        assert!(
+            matches!(
+                literal,
+                Decision::Deny {
+                    reason: DenyReason::DirectAddressBypass { .. }
+                }
+            ),
+            "a literal IP under an allowlist must be a NAMED bypass, got {literal:?}"
+        );
+        // And the flag must actually be set for literals: an IPv6 literal too.
+        let v6 = decide_connect(&policy, "::1", 443);
+        assert!(
+            matches!(
+                v6,
+                Decision::Deny {
+                    reason: DenyReason::DirectAddressBypass { .. }
+                }
+            ),
+            "{v6:?}"
+        );
+    }
+
+    #[test]
+    fn a_head_between_the_mutant_and_real_limit_gets_no_431() {
+        // Kills the `8 * 1024` -> `8 + 1024` mutant behaviorally: 4096 bytes
+        // of unterminated junk is UNDER the real 8 KiB limit, so the proxy
+        // must keep reading and, on EOF, say nothing. A 1032-byte limit
+        // would answer 431 here.
+        use std::os::unix::net::UnixStream;
+        let policy = policy_with("cache.nixos.org", 443);
+        let (a, mut b) = UnixStream::pair().expect("pair");
+        let server = std::thread::spawn(move || serve(as_file(a), &policy));
+        b.write_all(&vec![b'X'; 4096]).expect("write junk");
+        // Half-close: serve reads to EOF and returns WITHOUT writing.
+        let shutdown = b.shutdown(std::net::Shutdown::Write);
+        assert!(shutdown.is_ok());
+        let mut response = Vec::new();
+        b.read_to_end(&mut response).expect("read to eof");
+        assert!(
+            response.is_empty(),
+            "a 4 KiB unterminated head is under the 8 KiB limit: no 431 expected, got {:?}",
+            String::from_utf8_lossy(&response)
+        );
+        let _ = server.join();
+    }
+
+    #[test]
     fn serve_relays_an_allowed_connect_and_refuses_an_ungranted_one() {
         use std::os::unix::net::UnixStream;
         // A fake upstream the proxy will dial.
