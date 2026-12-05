@@ -287,7 +287,6 @@ impl Command {
         match *self {
             // `00` §5.3's editing verbs wait on the CST editor.
             Self::Edit(_)
-            | Self::Build
             | Self::Doctor
             | Self::Config { .. }
             | Self::Audit { .. }
@@ -299,6 +298,7 @@ impl Command {
             | Self::Resume { .. }
             | Self::Snapshots
             | Self::Status
+            | Self::Build
             | Self::Exec { .. }
             | Self::Run { .. }
             | Self::Version
@@ -1739,7 +1739,9 @@ mod tests {
             (Command::Status, false),
             (Command::Version, false),
             (Command::Help, false),
-            (Command::Build, true),
+            // `build` is dispatched and works (main.rs) — `start` calls the
+            // same path when packages are declared and no image is built.
+            (Command::Build, false),
             (
                 Command::Exec {
                     command: "true".to_owned(),

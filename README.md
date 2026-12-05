@@ -57,9 +57,12 @@ as asking to start it.
 | macOS, Apple Silicon | Virtualization.framework — working |
 | Linux | Cloud Hypervisor — in progress |
 
-Early days: the CLI and the macOS backend work, the guest is assembled from
-prebuilt packages rather than the NixOS system it is designed around, and
-`guest/guest.nix` is where that is headed once a Linux builder is in the loop.
+Early days, honestly stated: the CLI and the macOS backend work end to end.
+The default guest is a busybox stand-in; the real NixOS guest
+(`guest/guest.nix`) boots on Apple Silicon too via `RACHNA_GUEST=real-ext4`
+(see below), and the Linux/Cloud Hypervisor launch path is not built yet —
+Linux binaries publish, but `rachna start` on Linux exits 70 (unimplemented)
+rather than pretending.
 
 ## Install
 
@@ -197,23 +200,58 @@ ports forwarded to 127.0.0.1 on the host), and
 [`devenv`](examples/devenv/) (devenv + direnv as plain packages; the guest
 consumes `devenv.nix`/`.envrc` itself).
 
+## A typical session
+
+```sh
+cd ~/Projects/todo-api
+rachna init            # writes rachna.nix — edit it: packages, ports, network
+rachna start           # prints the grants, waits for `a`, boots, drops you INTO the guest shell
+# ...in the guest shell now: npm run dev, etc. `exit` leaves the VM running...
+rachna exec "npm test" # ...from another tab, against the SAME running VM
+rachna status          # what is running, and what it is allowed
+rachna suspend         # park it (1.3s measured); the project costs no vCPU while parked
+rachna resume          # ...and bring it back (0.8s measured)
+rachna stop            # shut it down for good
+```
+
+Each directory with a `rachna.nix` is its own VM. A second `rachna start` in the
+same directory attaches another shell to the already-running VM instead of
+booting a second one. `exec`/`run` with nothing running refuse with exit 77 and
+say `rachna start first`.
+
 ## Commands
 
-Working today:
+Everything `rachna --help` lists, grouped, with what works today:
+
+**Environment — the lifecycle** (all working)
 
 | Command | What it does |
 |---|---|
 | `rachna init` | write a starter `rachna.nix` — `tier = "none"` with the `cache.nixos.org:443` grant present but commented (an enforced allowlist needs root on macOS, so the default must boot on a stock Mac) |
-| `rachna start` | show the grants every time, wait for `a` (or `--accept` in CI), boot the VM **if not already running**, then at a terminal drop you into the guest shell |
-| `rachna exec <cmd>` | run a command in the **running** VM; stdout/stderr stream to your terminal, exit code propagates |
-| `rachna run <name>` | run a declared `entrypoints.<name>` in the running VM |
+| `rachna start [--accept]` | show the grants every time, wait for `a` (`--accept` is CI-only, ignored at a terminal), boot the VM **if not already running**, then at a terminal drop you into the guest shell. **Builds the project's image first** when `environment.packages` is declared and no image carries them yet — the fetch/build logs stream on your terminal |
 | `rachna stop` | graceful shutdown (guest init unmounts + syncs), then discard state |
-| `rachna suspend [name]` | write the guest's memory to disk and stop |
-| `rachna resume [name]` | bring a suspended environment back |
+| `rachna suspend [name]` / `rachna resume [name]` | write the guest's memory to disk and stop / bring it back |
 | `rachna snapshots` | what is parked, and which can be resumed |
 | `rachna status` | running / suspended / stopped, and what each is allowed |
-| `rachna build` | build this project's guest image host-side from `environment.packages`, ahead of time (CI, or before you sit down). **`start` does this automatically** when packages are declared and no image carries them yet — first start fetches, later starts are instant. Works from an installed binary too (builder script embedded; guest agent is the published prebuilt one from `~/.rachna/libexec/`) |
-| `rachna <tool> [args…]` (via a symlink named after the tool) | run an **exposed** tool in the running VM, arguments verbatim — only tools declared in `tools.expose` are proxied; the refusal names the grant that would allow it |
+| `rachna build` | build this project's guest image host-side from `environment.packages`, ahead of time (CI, or before you sit down). `start` does this automatically when needed — first start fetches, later starts are instant. Works from an installed binary too (builder script embedded; guest agent is the published prebuilt one from `~/.rachna/libexec/`) |
+| `rachna exec <cmd>` | run a command in the **running** VM; stdout/stderr stream to your terminal, exit code propagates |
+| `rachna run <name>` | run a declared `entrypoints.<name>` in the running VM |
+
+**Tool shims** (working): symlink `rachna` under a tool's name —
+`ln -s ~/.local/bin/rachna ~/.rachna/bin/rust-analyzer` — and run
+`rachna <tool> [args…]` as `rust-analyzer [args…]`: an **exposed** tool
+(`tools.expose` in `rachna.nix`) runs inside the running VM with arguments
+verbatim. Only exposed tools are proxied; the refusal names the exact grant
+that would allow it.
+
+**Permissions** (parsed, **not built yet** — they exit 70 and say so; edit
+`rachna.nix` by hand in the meantime, since the file is the only authority
+and there is deliberately no temporary grant): `allow <category> <target>…`,
+`revoke <category> <target>…`, `expose <kind> <name>`, `unexpose <name>`,
+`add package <name>`, `port <number>`, `set <path> <value>`, `secret <NAME>`.
+
+**Config & audit** (parsed, **not built yet**, exit 70): `config inspect|diff|validate`,
+`doctor`, `audit [--narrow] [--ci]`, `explain <run-id>`.
 
 Port forwarding and secret placeholders are live: `ports = [ { guest = 6379; host = 6379; } ]`
 binds **127.0.0.1** on the host and relays to the guest over vsock (no host
@@ -224,11 +262,14 @@ application's own name; only the placeholder value carries the rachna
 marker, and never the real value. The host-side proxy that would substitute the real value
 on the way out (`00` §3.6) is **not built yet**.
 
-Parsed but not built yet (they say so and refuse, rather than pretending):
-`allow` / `revoke` / `expose` / `unexpose` / `add package` / `port` / `set` /
-`secret` — these edit `rachna.nix`, and the comment-preserving editor they need
-is the missing piece; edit the file by hand in the meantime. Also `doctor`,
-`config inspect|diff|validate`, `audit`, `explain`.
+Port forwarding and secret placeholders are live: `ports = [ { guest = 6379; host = 6379; } ]`
+binds **127.0.0.1** on the host and relays to the guest over vsock (no host
+network device, so it works on a stock Mac with no root); a declared
+`secrets = [ "GITHUB_TOKEN" ]` gives the guest
+`GITHUB_TOKEN=rachna-placeholder-GITHUB_TOKEN` — the env var keeps the
+application's own name; only the placeholder value carries the rachna
+marker, and never the real value. The host-side proxy that would substitute the real value
+on the way out (`00` §3.6) is **not built yet**.
 
 ## What happens in which scenario
 
