@@ -321,21 +321,6 @@ pub fn guest_dir(rachna_root: &Path, guest_version: &str, arch: &str) -> PathBuf
         .join(format!("{guest_version}-{arch}"))
 }
 
-/// Where a PROJECT'S OWN guest image lives, keyed by its package set.
-///
-/// `00-PRODUCT.md` §1 promises an isolated Linux computer that `rachna.nix`
-/// configures, so a project declaring `environment.packages` gets an image
-/// built for it. That image cannot live in [`guest_dir`]: that directory is
-/// `08` §4.1.1's **only shared thing** — 493 MB per guest version rather
-/// than per project — and writing a project's packages into it would make
-/// every other project boot with them.
-///
-/// # Why keyed by the closure key rather than by project
-///
-/// Two projects declaring the same packages get the SAME directory, so the
-/// second one's first `rachna start` is a cache hit. Keying by project id
-/// would build the same image once per project, which for a team sharing a
-/// stack is the cost this exists to avoid. `ExecSpec::closure_key` is the
 /// The default Rachna root for a given home directory.
 ///
 /// Takes `home` rather than reading `$HOME` — same reason as

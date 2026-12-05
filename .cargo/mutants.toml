@@ -1,17 +1,5 @@
 # cargo-mutants configuration.
-
-# Mutation testing runs the suite once per mutant, so a slow test is paid
-# ~160 times over. The eval-sandbox tests spawn real `nix eval` and take ~100s
-# together, which made the unmutated baseline alone 95s and pushed the
-# auto-chosen per-mutant timeout to 476s.
-#
-# They are excluded here rather than from the gate: they prove the RESTRICTION
-# blocks real attacks, which is a property of the nix invocation, not of the
-# Rust logic a mutant changes. Nothing a mutant does to `src/` can make
-# `--restrict-eval` stop working. `ci/gate.sh sandbox` and a dedicated CI job
-# run them for real.
 test_tool = "nextest"
-additional_cargo_test_args = ["-E", "not binary(eval_sandbox)"]
 
 # One excluded mutation, with its reasoning.
 #
@@ -90,7 +78,7 @@ additional_cargo_test_args = ["-E", "not binary(eval_sandbox)"]
 # killing the test leaves it running.
 #
 # So the image lookup is excluded. It is not untestable — `boot.rs` has
-# nine tests over `find` and `find_for`, including every provenance case
+# nine tests over `find`, including every provenance case
 # and an incomplete directory — it is that MUTATING it costs the machine
 # rather than the suite. The alternative is a `stop` in every binary test,
 # which would hide the leak instead of preventing it.
@@ -109,10 +97,8 @@ exclude_re = [
   # `\\b` for this reason; mine did not, and `--list` still showed
   # `delete ! in Image::find`.
   "in Image::find\\b",
-  "in Image::find_for\\b",
   "in Image::in_dir\\b",
   "replace Image::find ->",
-  "replace Image::find_for ->",
   "replace Image::in_dir ->",
   "replace > with >= in days_between",
   "replace binary_has_entitlement -> bool with true",
@@ -142,26 +128,6 @@ exclude_re = [
   "replace commands::stop ->",
   "in commands::status\\b",
   "replace commands::status ->",
-  # `build` joins the list, and the pure half was EXTRACTED first.
-  #
-  # Mutation testing found seven survivors in `commands::build` after it
-  # landed. Four were one match guard —
-  # `output.ok && !output.stdout.trim().is_empty()` — replaced with
-  # `true`, with `false`, `&&` flipped to `||`, and the `!` deleted. That
-  # condition is pure, so it moved to `closure::usable_output` where a
-  # test kills all four, rather than being excluded in place.
-  #
-  # What remains is spawning `nix` three times and returning an
-  # `ExitCode`: the dry-run precheck, the build, and the pin resolution.
-  # A unit test cannot reach those conditions without a Nix installation,
-  # and `eval_sandbox` covers the one case that can be driven end to end
-  # (`build` on a bare spec, which took 153 s and lives out of the fast
-  # gate for that reason).
-  #
-  # Same debt as the six above, and the same real fix: move the remaining
-  # conditions into `closure.rs` where tests reach them.
-  "in commands::build\\b",
-  "replace commands::build ->",
   "in commands::spawn_supervisor\\b",
   "replace commands::spawn_supervisor ->",
   # `rachna-agent`'s entry point and its stdio adapter.

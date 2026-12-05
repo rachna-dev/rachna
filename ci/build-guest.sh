@@ -28,16 +28,10 @@ case "${2:-${GUEST_ARCH:-$(uname -m)}}" in
   *) echo "unsupported guest arch: ${2:-$(uname -m)}" >&2; exit 1 ;;
 esac
 NIX_SYSTEM="$ARCH-linux"
-# The default output directory. With a closure key it is a PROJECT image —
-# `layout::project_guest_dir` names it `<version>-<arch>-<key>` and
-# `Image::find_for` looks there first — and without one it is the shared base
-# image that `Image::find` loads. The two must not collide: writing a
-# project's packages into the shared directory would make every other project
-# boot with them.
-# The image's identity, when the caller supplies one.
-# `ExecSpec::closure_key` computes it host-side and
-# `layout::project_guest_dir` names the directory after it, so two projects
-# with the same packages share one image. Passed in rather than recomputed
+# The default output directory is the shared base image that
+# `Image::find` loads — there is exactly one image kind now: the stand-in
+# with nix baked in. Packages declared in `rachna.nix` are installed INSIDE
+# the guest at boot, so no per-project image is ever built host-side.
 # here: a second implementation of the same hash is how the host and the
 # build would disagree about which image is which.
 #
