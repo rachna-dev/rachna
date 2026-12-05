@@ -117,8 +117,8 @@ Then in any project directory:
 rachna init && rachna start
 ```
 
-The build is a one-time cost — the guest image is shared across every project
-(`~/.rachna/guests/`), so ten projects cost one image plus whatever each writes.
+One image serves every project — it is downloaded once by the installer into
+`~/.rachna/guests/`, and each project writes only its own disk.
 
 ## What `rachna.nix` accepts today
 
@@ -175,10 +175,13 @@ allowlisted hosts answer), into its per-project disk, so the tools are on
 PATH from the first `start`.
 
 `environment.packages` takes **any nixpkgs attribute name**, and Rachna does not
-check the list: Nix does, against the pinned revision, and it gives a better
-answer than a copy of the package set would. A project that declares packages
-gets its own guest image, keyed by the package set — so two projects declaring
-the same thing share one image and the second one's first start is a cache hit.
+check the list: Nix does, against the pinned revision baked into the image, and
+it gives a better answer than a copy of the package set would. There is one
+shared image for all projects — declared packages are installed *inside the VM
+at boot* into the project's own disk, so the first `start` that declares a new
+package takes as long as that `nix-env` run (console shows
+`RACHNA-PACKAGE-OK: <name>` per package), and every later `start` of the same
+project is instant.
 
 Deleting a line makes the environment **stricter**, never looser. An empty
 allowlist denies all network rather than permitting it.
