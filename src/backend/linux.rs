@@ -140,6 +140,11 @@ pub struct Launch {
     /// `Arc` so `Launch`'s `Clone` is a pointer clone — the fds themselves
     /// are dup'd only where they are handed to the hypervisor.
     pub network: Option<std::sync::Arc<NetworkAttachment>>,
+    /// Rootless allowlist enforcement: no network device at all; the guest
+    /// reaches the network only through a host-side CONNECT proxy on vsock
+    /// (`crate::proxy`), so the policy is enforced per-connection without
+    /// root. Mutually exclusive with `network` — `network` is `None` here.
+    pub proxy: bool,
 }
 
 /// One end of the data path for host-mediated networking.
@@ -500,6 +505,7 @@ mod tests {
             console_log: PathBuf::from("/p/console.log"),
             api_socket: PathBuf::from("/p/api.sock"),
             network: None,
+            proxy: false,
         }
     }
 

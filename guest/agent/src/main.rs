@@ -35,6 +35,15 @@ pub const AGENT_PORT: u32 = 42424;
 /// vsock port for the interactive shell (`rachna start` at a terminal).
 pub const SHELL_PORT: u32 = 42425;
 
+// The kernel-cmdline parameter that turns proxy mode on, and the ports it
+// implies, live in `rachna::proxy` on the host side — one owner, so the
+// two sides cannot drift apart.
+//
+// Proxy mode: the VM has NO network device; the guest reaches the network
+// only through a loopback CONNECT proxy bridged to the host's enforcing
+// proxy over vsock (`01` §2.5 — the guest never dials out except to the
+// host's fixed CID/port).
+
 fn main() -> ExitCode {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "all".to_owned());
     match mode.as_str() {
@@ -81,6 +90,27 @@ fn main() -> ExitCode {
             // only its own loopback — never the host's network.
             for port in forward_ports() {
                 std::thread::spawn(move || run_forwarder(port));
+            }
+            // PROXY MODE: the kernel cmdline carried `rachna.https_proxy=`
+            // because the host cannot attach a filtered network device
+            // (stock macOS: /dev/bpf is root-only). Export the proxy so
+            // every process this agent spawns (shells, exec'd commands)
+            // uses it, and start the loopback bridge to the host's
+            // enforcing proxy. The HOST decides what is allowed; this
+            // bridge only relays.
+            if let Some(url) = proxy_param(&read_cmdline()) {
+                // SAFETY: set before any exec'd child exists; the threads
+                // above read their config from already-parsed values, and
+                // children forked AFTER this point are exactly the ones
+                // that must inherit the proxy variables.
+                unsafe {
+                    std::env::set_var("HTTPS_PROXY", &url);
+                    std::env::set_var("https_proxy", &url);
+                    std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+                    std::env::set_var("no_proxy", "127.0.0.1,localhost");
+                }
+                eprintln!("rachna-guest-agent: proxy mode, HTTPS_PROXY={url}");
+                std::thread::spawn(run_proxy_bridge);
             }
             let a = agent.join();
             let s = shell.join();
@@ -182,6 +212,116 @@ fn run_forwarder(port: u16) {
             }
         }
     }
+}
+
+/// The `rachna.https_proxy=` value from a kernel command line, if any.
+///
+/// Pure over the string so it is testable on the host; the cmdline itself
+/// is read by [`read_cmdline`].
+fn proxy_param(cmdline: &str) -> Option<String> {
+    let prefix = format!("{}=", rachna::proxy::CMDLINE_PROXY_PARAM);
+    cmdline
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix(&prefix).map(str::to_owned))
+}
+
+/// The kernel command line of this boot.
+#[cfg(target_os = "linux")]
+fn read_cmdline() -> String {
+    std::fs::read_to_string("/proc/cmdline").unwrap_or_default()
+}
+
+/// Non-Linux hosts have no /proc; the agent is compiled there only so its
+/// relay/pty logic is testable.
+#[cfg(not(target_os = "linux"))]
+fn read_cmdline() -> String {
+    String::new()
+}
+
+/// Bridges the guest's loopback proxy port to the host's CONNECT proxy
+/// over vsock. In proxy mode the VM has no network device, so this is the
+/// only path out — and the host answers every CONNECT against the
+/// allowlist (`crate::proxy::serve`), so the guest cannot bypass it by
+/// talking to anything else: there is nothing else to talk to.
+fn run_proxy_bridge() {
+    let port = rachna::proxy::GUEST_PROXY_PORT;
+    let listener = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("rachna-guest-agent: cannot bind proxy bridge on 127.0.0.1:{port}: {error}");
+            return;
+        }
+    };
+    eprintln!(
+        "rachna-guest-agent: proxy bridge 127.0.0.1:{port} -> vsock {}",
+        rachna::proxy::PROXY_VSOCK_PORT
+    );
+    for conn in listener.incoming() {
+        match conn {
+            Ok(tcp) => {
+                std::thread::spawn(move || {
+                    // The host is CID 2 (`VMADDR_CID_HOST`); the guest dials
+                    // only this fixed address, never anything it chose.
+                    match connect_vsock(libc::VMADDR_CID_HOST, rachna::proxy::PROXY_VSOCK_PORT) {
+                        Ok(vsock) => {
+                            let _ = relay(tcp.as_raw_fd(), vsock.as_raw_fd());
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "rachna-guest-agent: vsock connect to host proxy failed: {error}"
+                            );
+                        }
+                    }
+                });
+            }
+            Err(error) => {
+                eprintln!("rachna-guest-agent: proxy bridge accept failed: {error}");
+            }
+        }
+    }
+}
+
+/// Connects to a vsock port on the given CID. The host is
+/// `VMADDR_CID_HOST` (2).
+#[cfg(target_os = "linux")]
+fn connect_vsock(cid: u32, port: u32) -> std::io::Result<std::os::unix::io::OwnedFd> {
+    use std::os::unix::io::OwnedFd;
+    // SAFETY: plain socket setup; the fd is checked before use below.
+    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: zeroed is valid for sockaddr_vm; the fields that matter are
+    // set right after.
+    let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+    addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+    addr.svm_port = port;
+    addr.svm_cid = cid;
+    // SAFETY: `addr` is a valid sockaddr_vm of the right size.
+    let connected = unsafe {
+        libc::connect(
+            fd,
+            &addr as *const libc::sockaddr_vm as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+        )
+    };
+    if connected < 0 {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: fd is a live, unconnected socket owned here.
+        unsafe { libc::close(fd) };
+        return Err(error);
+    }
+    // SAFETY: fd is a connected vsock socket; ownership moves to the caller.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Non-Linux hosts have no AF_VSOCK; see `listen_vsock`.
+#[cfg(not(target_os = "linux"))]
+fn connect_vsock(_cid: u32, _port: u32) -> std::io::Result<std::os::unix::io::OwnedFd> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "AF_VSOCK exists only in the Linux guest",
+    ))
 }
 
 /// Serves an interactive pty shell on a vsock port.
@@ -447,6 +587,29 @@ mod tests {
         let written = std::fs::read_to_string(&console).expect("marker written");
         assert_eq!(written, "RACHNA-READY\n");
         let _ = std::fs::remove_file(&console);
+    }
+
+    /// Proxy mode is recognized from the kernel cmdline and only from that
+    /// parameter — a guest that did not get `rachna.https_proxy=` must not
+    /// start a bridge (it would have nothing to bridge TO, and the env
+    /// would point at a dead proxy).
+    #[test]
+    fn proxy_param_reads_only_the_https_proxy_parameter() {
+        let param = format!("{}=", rachna::proxy::CMDLINE_PROXY_PARAM);
+        let cmdline = format!(
+            "console=hvc0 root=/dev/vda rw {param}{} rachna.forward=6379",
+            rachna::proxy::GUEST_PROXY_URL
+        );
+        assert_eq!(
+            proxy_param(&cmdline),
+            Some(rachna::proxy::GUEST_PROXY_URL.to_owned())
+        );
+        assert_eq!(proxy_param("console=hvc0 root=/dev/vda rw"), None);
+        // A lookalike that is not the parameter must not match.
+        assert_eq!(
+            proxy_param("console=hvc0 rachna.https_proxyx=http://evil:1"),
+            None
+        );
     }
 
     /// The agent announces readiness on the console only when the guest

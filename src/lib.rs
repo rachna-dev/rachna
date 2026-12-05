@@ -180,6 +180,7 @@ pub mod lifecycle;
 pub mod lock;
 pub mod net;
 pub mod policy;
+pub mod proxy;
 pub mod summary;
 pub mod supervise;
 pub mod synthesize;

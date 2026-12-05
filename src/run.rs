@@ -391,7 +391,19 @@ pub fn check(
         .iter()
         .filter(|grant| matches!(grant, crate::grant::Grant::Port { .. }))
         .count();
-    tap::check(policy.tier, forwarded_ports, tap_capability).map_err(StartError::Unenforceable)?;
+    // PROXY MODE: an allowlist does not need a tap device. When the host
+    // cannot create one (a stock macOS: /dev/bpf is root-only), the policy
+    // is enforced instead by a host-side CONNECT proxy the guest reaches
+    // over vsock with no network device at all (`crate::proxy`) — rootless.
+    // The refusal below stays for the broker path, which DOES need the
+    // device; proxy mode bypasses it because there is no device to check.
+    let proxy_mode = cfg!(target_os = "macos")
+        && policy.tier.permits_any_network()
+        && !tap_capability.can_create_tap();
+    if !proxy_mode {
+        tap::check(policy.tier, forwarded_ports, tap_capability)
+            .map_err(StartError::Unenforceable)?;
+    }
 
     // Step 4: the grant set.
     let summary = AccessSummary::new(policy.tier, policy.profile, &policy.grants);
@@ -460,6 +472,7 @@ pub fn check(
         },
         divergence: resuming.and_then(describe_divergence),
         summary,
+        proxy: proxy_mode,
     })
 }
 
@@ -545,6 +558,9 @@ pub struct Gate {
     pub divergence: Option<String>,
     /// The summary itself, for a caller that needs to record it.
     pub summary: AccessSummary,
+    /// Rootless allowlist enforcement: start the CONNECT proxy instead of
+    /// the network broker. See `check` for when this is set.
+    pub proxy: bool,
 }
 
 impl Gate {
@@ -1003,7 +1019,7 @@ mod tests {
         // asking a user to approve a grant set that cannot run would spend
         // their acknowledgement on an environment that then fails.
         let policy = policy(Tier::Allowlist, vec![network("github.com")]);
-        let error = check(
+        let result = check(
             &policy,
             &tap::Capability::Missing {
                 helper: PathBuf::from("/usr/local/bin/rachna-netd"),
@@ -1014,17 +1030,75 @@ mod tests {
             History::Fresh,
             None,
             false,
-        )
-        .expect_err("an unenforceable policy must be refused");
-
-        assert!(matches!(error, StartError::Unenforceable(_)), "{error:?}");
-        // And the message is the capability one, not the grant summary.
-        let text = error.to_string();
-        assert!(text.contains("CAP_NET_ADMIN"), "{text}");
-        assert!(
-            !text.contains("has not run here before"),
-            "the gate ran before the enforceability check: {text}"
         );
+        #[cfg(target_os = "macos")]
+        {
+            // A stock Mac cannot open /dev/bpf, but it does not need to:
+            // the allowlist is enforced by the rootless CONNECT proxy, so
+            // the policy IS enforceable and the gate says proxy mode.
+            let gate = result.expect("proxy mode is enforceable without root");
+            assert!(gate.proxy, "macOS without tap must go proxy, not refuse");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let error = result.expect_err("an unenforceable policy must be refused");
+            assert!(matches!(error, StartError::Unenforceable(_)), "{error:?}");
+            // And the message is the capability one, not the grant summary.
+            let text = error.to_string();
+            assert!(text.contains("CAP_NET_ADMIN"), "{text}");
+            assert!(
+                !text.contains("has not run here before"),
+                "the gate ran before the enforceability check: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_mode_needs_a_network_tier_and_no_tap_and_macos() {
+        let no_tap = tap::Capability::Unknown {
+            why: "no /dev/bpf access".to_owned(),
+        };
+        // tier none: nothing network to enforce, so no proxy and no refusal.
+        let gate = check(
+            &policy(Tier::None, vec![]),
+            &no_tap,
+            Approval::Unseen,
+            History::Fresh,
+            None,
+            false,
+        )
+        .expect("a none tier needs no capability");
+        assert!(!gate.proxy);
+
+        // tap present: the broker path enforces on the data path, no proxy.
+        let gate = check(
+            &policy(Tier::Allowlist, vec![network("github.com")]),
+            &tap::Capability::Present,
+            Approval::Unseen,
+            History::Fresh,
+            None,
+            false,
+        )
+        .expect("enforceable");
+        assert!(!gate.proxy);
+
+        // allowlist without tap: macOS goes proxy, anything else refuses.
+        let result = check(
+            &policy(Tier::Allowlist, vec![network("github.com")]),
+            &no_tap,
+            Approval::Unseen,
+            History::Fresh,
+            None,
+            false,
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(result.expect("proxy mode").proxy);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(matches!(result, Err(StartError::Unenforceable(_))));
+        }
     }
 
     #[test]

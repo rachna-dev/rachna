@@ -56,6 +56,7 @@ fn launch(kernel: PathBuf, initrd: PathBuf, dir: &std::path::Path) -> Launch {
         console_log: dir.join("console.log"),
         api_socket: dir.join("api.sock"),
         network: None,
+        proxy: false,
     }
 }
 

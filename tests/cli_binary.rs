@@ -296,28 +296,24 @@ fn init_writes_a_config_that_is_valid_and_denies_by_default() {
     assert!(!text.trim().is_empty(), "rachna.nix is empty");
 
     // DENY BY DEFAULT, which is the product's central claim (`00` §1): the
-    // starter config must grant NOTHING active. The default tier is `none`
-    // (no network device at all) because an enforced `allowlist` needs root
-    // on macOS (/dev/bpf) and Rachna refuses to start with a policy it
-    // cannot enforce — an allowlist default made the first `rachna start`
-    // fail on every stock Mac. The binary-cache grant is still there but
-    // COMMENTED, with the reason next to it: a guest that cannot reach
-    // cache.nixos.org cannot fetch any package it was not baked with, and
-    // "installs nothing" is a confusing failure — but it must be a choice
-    // the user makes, not the default they are stuck on.
+    // starter config's only active network grant is the Nix binary cache.
+    // The default tier is `allowlist` because it is now enforceable WITHOUT
+    // root on macOS: the guest gets no network device at all and reaches
+    // the network only through a host-side CONNECT proxy that applies the
+    // list per connection (`crate::proxy`). The old default `none` existed
+    // only because an enforced allowlist then needed /dev/bpf (root-only)
+    // and Rachna correctly refused to start with a policy it could not
+    // enforce — but "cannot fetch packages" is a confusing first-run
+    // failure, so the cache grant ships ACTIVE under the rootless proxy.
     assert!(
-        text.contains("tier = \"none\";"),
-        "the starter config must default to tier none (boots on a stock Mac): {text}"
+        text.contains("tier = \"allowlist\";"),
+        "the starter config must default to an enforced allowlist: {text}"
     );
     assert!(
-        !text
-            .lines()
-            .any(|l| l.trim_start().starts_with("network.allow")),
-        "the starter config must not ACTIVATE any network grant: {text}"
-    );
-    assert!(
-        text.contains("# network.allow = [ \"cache.nixos.org:443\" ];"),
-        "the starter config should still show the cache grant, commented: {text}"
+        text.lines().any(|l| l
+            .trim_start()
+            .starts_with("network.allow = [ \"cache.nixos.org:443\" ];")),
+        "the starter config must ACTIVELY allow only the binary cache: {text}"
     );
     assert!(
         !text.contains("network.allow = [ \"*\"") && !text.contains("tier = \"open\""),
@@ -347,16 +343,15 @@ fn init_writes_a_config_that_is_valid_and_denies_by_default() {
         // The keys the parser reads, in the shape it expects. A template
         // that evaluates to the wrong SHAPE fails at `start` instead, where
         // the message is about a config the user did not write.
-        // `network` is deliberately NOT required: the starter config's only
-        // network line is the commented cache grant (an active allowlist
-        // default refuses to boot on a stock Mac), so the evaluated config
-        // has no network key and the parser must default it.
+        // The starter config's only network grant is the binary cache, and
+        // that is the whole active network block — enforceable rootlessly
+        // via the CONNECT proxy, so it ships active.
         for key in ["tier", "profile", "environment"] {
             assert!(json.contains(key), "{key} missing from {json}");
         }
         assert!(
-            !json.contains("\"network\""),
-            "the starter config must not evaluate to an active network block: {json}"
+            json.contains("\"network\":{\"allow\":[\"cache.nixos.org:443\"]}"),
+            "the starter config must allow only the cache: {json}"
         );
     } else {
         println!("SKIP: no `nix`, so the template is checked as text only");
@@ -414,28 +409,25 @@ fn every_start_prints_the_access_summary_even_when_approved() {
     //   the grant set must be NON-EMPTY, or `needs_input` is false and the
     //   gate never asks — hence the mount
     //
-    //   the tier must be `none`, because `needs_tap` requires an enforced
-    //   allowlist whenever `tier.permits_any_network()`, which is true for
-    //   EVERY tier except `none` — even `allowlist` with an empty list.
-    //   On Linux that capability is missing (`rachna-netd` is not built),
-    //   so `start` refuses before the gate and every assertion below
-    //   describes output that was never produced.
+    //   the tier must be `none` on LINUX, because there the broker path
+    //   needs the tap helper (`rachna-netd`, not built) and `start`
+    //   refuses before the gate; on macOS an allowlist is enforced
+    //   rootlessly by the CONNECT proxy, but the test must behave the same
+    //   on both, so it pins `none` and swaps the active cache grant for a
+    //   mount grant (enforceable on every platform).
     //
-    // The init template already ships `tier = "none"` (an allowlist default
-    // refuses to boot on a stock Mac), so the only edit needed is to swap
-    // the commented cache grant for a real mount grant.
+    // The init template now ships `tier = "allowlist"` with the cache grant
+    // ACTIVE — enforceable without root via the proxy — so both lines are
+    // replaced here.
     std::fs::write(
         &config,
-        text.replace(
-            "# network.allow = [ \"cache.nixos.org:443\" ];",
-            "filesystem.mounts = [ { source = \"/tmp\"; } ];",
-        ),
+        text.replace("tier = \"allowlist\";", "tier = \"none\";")
+            .replace(
+                "network.allow = [ \"cache.nixos.org:443\" ];",
+                "filesystem.mounts = [ { source = \"/tmp\"; } ];",
+            ),
     )
     .expect("widen");
-
-    // First start, piped: there is no keypress to wait for, so the gate
-    // accepts AFTER printing the summary — and says so. The summary is
-    // unconditional (`00` §3.10c: the grants are visible every time), and
     // the auto-accept is announced rather than silent, so a pipeline's log
     // shows what was permitted.
     let (first, code) = run(&["start"]);

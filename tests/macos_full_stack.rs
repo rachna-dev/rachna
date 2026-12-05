@@ -79,6 +79,7 @@ fn launch(kernel: PathBuf, initrd: PathBuf, root: PathBuf, dir: &std::path::Path
         console_log: dir.join("console.log"),
         api_socket: dir.join("api.sock"),
         network: None,
+        proxy: false,
     }
 }
 
@@ -240,8 +241,11 @@ fn the_guest_can_read_a_file_the_host_just_wrote() {
         &paths,
         &workspace,
         &dir,
-        private_root(&root, &dir),
-        state_volume(&dir),
+        rachna::boot::Volumes {
+            root: private_root(&root, &dir),
+            state: state_volume(&dir),
+        },
+        false,
     );
     // The console must land where this test reads it, and `launch_for`
     // puts it under the project's runtime directory.

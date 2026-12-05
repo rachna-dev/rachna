@@ -297,6 +297,18 @@ impl Provenance {
     }
 }
 
+/// The two disks of a project VM: the per-project copy of the root image
+/// and the state volume. Bundled into `launch_for`'s signature because the
+/// two always travel together and the function already sits at clippy's
+/// argument limit.
+#[derive(Debug)]
+pub struct Volumes {
+    /// The per-project writable copy of the shared image.
+    pub root: PathBuf,
+    /// The persistent `/data` volume.
+    pub state: PathBuf,
+}
+
 /// Builds the launch for this policy and image.
 ///
 /// The root disk is **writable** and per-project: `00` §7's layers make the
@@ -311,9 +323,10 @@ pub fn launch_for(
     paths: &ProjectPaths,
     project_dir: &Path,
     home: &Path,
-    root: PathBuf,
-    state: PathBuf,
+    volumes: Volumes,
+    proxy: bool,
 ) -> Launch {
+    let Volumes { root, state } = volumes;
     let shares = shares_for(policy, project_dir, home);
     Launch {
         kernel: image.kernel.clone(),
@@ -325,10 +338,11 @@ pub fn launch_for(
         // `mount_parameters` for why that is the only channel available
         // before the guest has mounted anything.
         cmdline: format!(
-            "console=hvc0 root=/dev/vda rw{}{}{}{}",
+            "console=hvc0 root=/dev/vda rw{}{}{}{}{}",
             mount_parameters(&shares),
             substituter_parameters(policy),
             forward_parameters(policy),
+            proxy_parameters(proxy),
             image
                 .init
                 .as_ref()
@@ -362,7 +376,31 @@ pub fn launch_for(
         shares,
         console_log: paths.console_log(),
         api_socket: paths.api_socket(),
-        network: network_attachment(policy),
+        // Proxy mode replaces the device: the guest has NO network
+        // interface, and reaches the outside only through the host's
+        // CONNECT proxy, which enforces the allowlist per connection
+        // without root. Both at once would be a second, unfiltered path.
+        network: if proxy {
+            None
+        } else {
+            network_attachment(policy)
+        },
+        proxy,
+    }
+}
+
+/// The kernel-cmdline channel for proxy mode: the guest agent reads this
+/// and points `HTTPS_PROXY` at its own loopback bridge, which forwards to
+/// the host's proxy over vsock (`crate::proxy`).
+fn proxy_parameters(proxy: bool) -> String {
+    if proxy {
+        format!(
+            " {}={}",
+            crate::proxy::CMDLINE_PROXY_PARAM,
+            crate::proxy::GUEST_PROXY_URL
+        )
+    } else {
+        String::new()
     }
 }
 
@@ -1119,6 +1157,68 @@ mod tests {
         assert_eq!(forward_parameters(&policy), "");
     }
 
+    #[test]
+    fn proxy_mode_carries_the_proxy_url_on_the_cmdline_and_no_network_device() {
+        // Rootless allowlist: the cmdline is the ONLY channel to the guest
+        // before it has mounted anything, so the proxy URL rides there.
+        assert_eq!(
+            proxy_parameters(true),
+            format!(
+                " {}={}",
+                crate::proxy::CMDLINE_PROXY_PARAM,
+                crate::proxy::GUEST_PROXY_URL
+            )
+        );
+        assert_eq!(proxy_parameters(false), "");
+
+        let policy = policy_allowing(&["cache.nixos.org:443"]);
+        let root = scratch("proxy-mode");
+        install_image(&crate::layout::guest_dir(
+            &root,
+            crate::layout::GUEST_VERSION,
+            host_arch(),
+        ));
+        let image = Image::find(&root).expect("found");
+        let project = crate::layout::ProjectId::new("demo-abcd").expect("valid id");
+        let paths = ProjectPaths::new(&root, &project);
+
+        let launch = launch_for(
+            &policy,
+            &image,
+            &paths,
+            Path::new("/some/project"),
+            Path::new("/Users/someone"),
+            Volumes {
+                root: PathBuf::from("/tmp/root.img"),
+                state: PathBuf::from("/tmp/state.img"),
+            },
+            true,
+        );
+        assert!(launch.proxy);
+        // No device: with a network device attached, the guest would have a
+        // second, unfiltered path around the proxy.
+        assert!(launch.network.is_none());
+        assert!(launch.cmdline.contains(crate::proxy::CMDLINE_PROXY_PARAM));
+        assert!(launch.cmdline.contains(crate::proxy::GUEST_PROXY_URL));
+
+        // And off: a device is attached as before and no proxy param rides.
+        let plain = launch_for(
+            &policy,
+            &image,
+            &paths,
+            Path::new("/some/project"),
+            Path::new("/Users/someone"),
+            Volumes {
+                root: PathBuf::from("/tmp/root.img"),
+                state: PathBuf::from("/tmp/state.img"),
+            },
+            false,
+        );
+        assert!(!plain.proxy);
+        assert!(!plain.cmdline.contains(crate::proxy::CMDLINE_PROXY_PARAM));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn policy_allowing(hosts: &[&str]) -> Policy {
         let mut policy = policy();
         policy.grants = hosts
@@ -1670,8 +1770,11 @@ mod tests {
             &paths,
             Path::new("/some/project"),
             Path::new("/Users/someone"),
-            PathBuf::from("/tmp/root.img"),
-            PathBuf::from("/tmp/state.img"),
+            Volumes {
+                root: PathBuf::from("/tmp/root.img"),
+                state: PathBuf::from("/tmp/state.img"),
+            },
+            false,
         );
         // THE WORKSPACE IS SHARED. Without it the environment cannot see
         // the project it exists to work on, which is `00` §1's premise.
@@ -1801,8 +1904,11 @@ mod tests {
             &paths,
             Path::new("/some/project"),
             Path::new("/Users/someone"),
-            PathBuf::from("/tmp/root.img"),
-            PathBuf::from("/tmp/state.img"),
+            Volumes {
+                root: PathBuf::from("/tmp/root.img"),
+                state: PathBuf::from("/tmp/state.img"),
+            },
+            false,
         );
 
         // The workspace, plus the declared mount.
@@ -1873,8 +1979,11 @@ mod tests {
             &paths,
             Path::new("/some/project"),
             Path::new("/Users/someone"),
-            PathBuf::from("/tmp/root.img"),
-            PathBuf::from("/tmp/state.img"),
+            Volumes {
+                root: PathBuf::from("/tmp/root.img"),
+                state: PathBuf::from("/tmp/state.img"),
+            },
+            false,
         );
         let declared = launch
             .shares
@@ -1917,8 +2026,11 @@ mod tests {
             &paths,
             Path::new("/some/project"),
             Path::new("/Users/someone"),
-            PathBuf::from("/tmp/root.img"),
-            PathBuf::from("/tmp/state.img"),
+            Volumes {
+                root: PathBuf::from("/tmp/root.img"),
+                state: PathBuf::from("/tmp/state.img"),
+            },
+            false,
         );
         assert_eq!(
             launch.shares.len(),
@@ -2347,8 +2459,11 @@ mod tests {
             &paths,
             Path::new("/some/project"),
             Path::new("/Users/x"),
-            PathBuf::from("/tmp/root.img"),
-            PathBuf::from("/tmp/state.img"),
+            Volumes {
+                root: PathBuf::from("/tmp/root.img"),
+                state: PathBuf::from("/tmp/state.img"),
+            },
+            false,
         );
         assert!(
             launch

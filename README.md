@@ -191,6 +191,36 @@ allowlist denies all network rather than permitting it.
 A project cannot pin its own nixpkgs revision — that belongs to the `rachna`
 version, so two people with the same `rachna.nix` get the same machine.
 
+## Network enforcement (and why a stock Mac can run an allowlist)
+
+`tier` decides what network the VM gets at all:
+
+| tier | meaning | enforcement |
+|---|---|---|
+| `none` | **no network device attached** — deny-by-default is structural | nothing to enforce; there is no NIC |
+| `allowlist` | only `network.allow` entries | see below |
+| `internet` / `open` | unrestricted | device attached, no per-host filtering |
+
+On macOS the classic data-path enforcement is a BPF filter on the WAN
+interface — and `/dev/bpf` is `crw------- root:wheel`, so a stock Mac **cannot
+open it** (measured: EACCES as uid 501). Rachna never silently downgrades, so
+this used to mean `tier = "allowlist"` refused to start on a normal Mac.
+
+The fix is to make the allowlist enforceable with **no privilege at all**: in
+proxy mode the guest gets **no network device**, so there is no data path to
+filter or bypass. Its only route out is a loopback CONNECT proxy inside the
+guest (port 8080, bridged by the agent over vsock to port 41080 on the host),
+where the host answers every `CONNECT host:port` through the one policy engine.
+Only HTTPS CONNECT is proxied — plain-HTTP absolute-URI requests get a 405,
+because a host allowlist cannot be checked honestly against cleartext — and
+literal IPs are refused under an allowlist (a name list that resolves for the
+guest is not a boundary). Verified live on an unprivileged Mac: the guest has
+no `eth0`, `CONNECT example.com:443` → `403 not in network.allow`,
+`CONNECT 93.184.216.34:443` → 403, `CONNECT cache.nixos.org:443` → 200 and the
+connection relays. When the host *can* create a tap (root, or Linux with the
+helper), the broker path on a socketpair is used instead; the policy decision
+is the same either way.
+
 ## Examples
 
 [`examples/`](examples/) has three copy-and-run projects:
@@ -227,15 +257,15 @@ Everything `rachna --help` lists, grouped, with what works today:
 
 | Command | What it does |
 |---|---|
-| `rachna init` | write a starter `rachna.nix` — `tier = "none"` with the `cache.nixos.org:443` grant present but commented (an enforced allowlist needs root on macOS, so the default must boot on a stock Mac) |
-| `rachna start [--accept]` | show the grants every time, wait for `a` (`--accept` is CI-only, ignored at a terminal), boot the VM **if not already running**, then at a terminal drop you into the guest shell. **Builds the project's image first** when `environment.packages` is declared and no image carries them yet — the fetch/build logs stream on your terminal |
+| `rachna init` | write a starter `rachna.nix` — `tier = "allowlist"` with only `network.allow = [ "cache.nixos.org:443" ]` active, so `nix` can fetch packages out of the box. Enforced **rootlessly** on macOS via the CONNECT proxy (see *Network enforcement*) |
+| `rachna start` | print the grants every time, then boot the VM **if not already running** and at a terminal drop you into the guest shell. At a terminal the gate waits for `a`; with **no TTY** (CI/pipeline) it accepts automatically after printing the summary, and says so. **Builds the project's image first** when `environment.packages` is declared and no image carries them yet — the fetch/build logs stream on your terminal |
 | `rachna stop` | graceful shutdown (guest init unmounts + syncs), then discard state |
 | `rachna suspend [name]` / `rachna resume [name]` | write the guest's memory to disk and stop / bring it back |
 | `rachna snapshots` | what is parked, and which can be resumed |
 | `rachna status` | running / suspended / stopped, and what each is allowed |
 | `rachna build` | build this project's guest image host-side from `environment.packages`, ahead of time (CI, or before you sit down). `start` does this automatically when needed — first start fetches, later starts are instant. Works from an installed binary too (builder script embedded; guest agent is the published prebuilt one from `~/.rachna/libexec/`) |
 | `rachna exec <cmd>` | run a command in the **running** VM; stdout/stderr stream to your terminal, exit code propagates |
-| `rachna run <name>` | run a declared `entrypoints.<name>` in the running VM |
+| `rachna run <name>` | run a declared `entrypoints.<name>` command **in the running VM** (e.g. `entrypoints = { dev = "npm run dev"; }` → `rachna run dev`); streams output, propagates the exit code, refuses with exit 77 when nothing is running |
 
 **Tool shims** (working): symlink `rachna` under a tool's name —
 `ln -s ~/.local/bin/rachna ~/.rachna/bin/rust-analyzer` — and run
@@ -244,18 +274,19 @@ Everything `rachna --help` lists, grouped, with what works today:
 verbatim. Only exposed tools are proxied; the refusal names the exact grant
 that would allow it.
 
-**Permissions** (parsed, **not built yet** — they exit 70 and say so; edit
-`rachna.nix` by hand in the meantime, since the file is the only authority
-and there is deliberately no temporary grant): `allow <category> <target>…`,
-`revoke <category> <target>…`, `expose <kind> <name>`, `unexpose <name>`,
-`add package <name>`, `port <number>`, `set <path> <value>`, `secret <NAME>`.
+**Editing permissions**: there are deliberately no `allow`/`revoke`/`expose`/`add`/`set`/`secret`
+verbs — `rachna.nix` is the only authority and there is no temporary grant. Edit the
+file by hand; an unknown verb says so. A change while the VM runs is detected and shown
+by `status` (never auto-applied); restart to apply it, and the gate asks again if the
+change widens the grants.
 
 **Config & audit** (parsed, **not built yet**, exit 70): `config inspect|diff|validate`,
 `doctor`, `audit [--narrow] [--ci]`, `explain <run-id>`.
 
 Port forwarding and secret placeholders are live: `ports = [ { guest = 6379; host = 6379; } ]`
 binds **127.0.0.1** on the host and relays to the guest over vsock (no host
-network device, so it works on a stock Mac with no root); a declared
+network device, so it works on a stock Mac with no root; verified live:
+a guest service on 6379 answers on the host's 127.0.0.1:6379). A declared
 `secrets = [ "GITHUB_TOKEN" ]` gives the guest
 `GITHUB_TOKEN=rachna-placeholder-GITHUB_TOKEN` — the env var keeps the
 application's own name; only the placeholder value carries the rachna
@@ -271,12 +302,27 @@ application's own name; only the placeholder value carries the rachna
 marker, and never the real value. The host-side proxy that would substitute the real value
 on the way out (`00` §3.6) is **not built yet**.
 
+## How the guest reaches your Mac (and your Mac reaches the guest)
+
+Four channels, all declared in `rachna.nix`, all enforced host-side:
+
+| channel | declared as | direction | status |
+|---|---|---|---|
+| workspace + mounts | project dir is automatic (`/workspace`, rw); `filesystem.mounts` for the rest | host ↔ guest files | working (virtiofs; `rachna.nix` itself is excluded from the mount) |
+| port forwards | `ports = [ { guest = 6379; host = 6379; } ]` | host `127.0.0.1:host` → guest `127.0.0.1:guest` over vsock | working, live-verified |
+| tool shims | `tools = [ { kind = "lsp"; name = "rust-analyzer"; } ]` + symlink `rachna` as the tool name | you run `rust-analyzer …` on the host; it executes in the VM | working; only exposed tools proxy, the refusal names the narrowest grant that would allow it |
+| secrets | `secrets = [ "GITHUB_TOKEN" ]` | guest sees `GITHUB_TOKEN=rachna-placeholder-GITHUB_TOKEN`; the real value never enters the VM | placeholder working; the host-side substitution proxy is **not built yet** |
+
+And outbound: see *Network enforcement* above. `rachna exec "…"` / `rachna run <name>`
+are the fifth channel — commands you send into the running VM over the api socket,
+stdio streamed, exit code propagated.
+
 ## What happens in which scenario
 
 | Scenario | Behavior |
 |---|---|
 | `start`, nothing running, at a terminal | gate → `a` → **build the project image first if `environment.packages` is declared and not built yet, with the fetch/assembly logs streaming on your terminal** → boot → you are **in the guest shell** |
-| `start`, nothing running, in CI (no TTY) | gate → `--accept` → boot → returns when the guest prints its ready marker |
+| `start`, nothing running, in CI (no TTY) | gate → prints the summary, then **auto-accepts** (announced: `not a terminal — accepting`) → boot → returns when the guest prints its ready marker. At a terminal there is no flag that skips the keypress |
 | `start`, VM already running | prints `already running`, attaches another shell to the **same** VM |
 | you type `exit` in the guest shell | back at your host prompt; **the VM keeps running** |
 | you close the terminal that started it | SIGHUP → supervisor shuts the VM down **gracefully** |
@@ -301,8 +347,10 @@ you                      rachna (host binary)                 guest VM
 │                              │        │              rachna-guest-agent (in image)
 │                              │        │                ├─ 42424: framed exec protocol
 │                              │        │                ├─ 42425: pty login shell per conn
-│                              │        │                └─ 40000+port: forwarder per granted port
-│                              │        │                     (→ 127.0.0.1:port inside the VM)
+│                              │        │                ├─ 40000+port: forwarder per granted port
+│                              │        │                │    (→ 127.0.0.1:port inside the VM)
+│                              │        │                └─ 8080: CONNECT-proxy bridge ─► host proxy
+│                              │        │                     on vsock 41080 (allowlist mode, no NIC)
 │  ◄── in the guest shell ◄────┼── api.sock ◄─ Shell frames ◄──────┘
 │  (exit → VM stays up)        │
 │                              │
@@ -316,9 +364,13 @@ you                      rachna (host binary)                 guest VM
 └── terminal closes ─────────► SIGHUP → same graceful shutdown as `stop`
 
 host policy (deny-by-default) is enforced ON THE HOST, never trusted to the
-guest: network frames cross an L2 broker on a socketpair (allowlist or no NIC
-at all), fs is virtiofs mounts only, env vars are injected by name, .git is
-tamper-checked at start/stop.
+guest: in allowlist mode with no tap capability the guest gets **no NIC at all**
+and every connection crosses the CONNECT proxy on vsock 41080, decided per
+request by the one policy engine (measured live: `CONNECT example.com:443` →
+403, literal IPs → 403, `CONNECT cache.nixos.org:443` → 200); with tap
+capability, frames cross an L2 broker on a socketpair instead. Either way
+`tier = "none"` means no network device at all. fs is virtiofs mounts only,
+env vars are injected by name, .git is tamper-checked at start/stop.
 ```
 
 ## Where things live

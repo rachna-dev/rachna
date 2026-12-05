@@ -60,8 +60,11 @@
 
 use crate::backend::linux::Launch;
 use objc2::rc::Retained;
-use objc2::AnyThread;
-use objc2_foundation::{NSArray, NSError, NSFileHandle, NSString, NSURL};
+use objc2::runtime::ProtocolObject;
+use objc2::{define_class, msg_send, AnyThread, DefinedClass};
+use objc2_foundation::{
+    NSArray, NSError, NSFileHandle, NSObject, NSObjectProtocol, NSString, NSURL,
+};
 use objc2_virtualization::{
     VZDirectorySharingDeviceConfiguration, VZDiskImageStorageDeviceAttachment,
     VZEntropyDeviceConfiguration, VZFileHandleNetworkDeviceAttachment, VZFileSerialPortAttachment,
@@ -71,7 +74,8 @@ use objc2_virtualization::{
     VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioEntropyDeviceConfiguration,
     VZVirtioFileSystemDeviceConfiguration, VZVirtioNetworkDeviceConfiguration,
     VZVirtioSocketConnection, VZVirtioSocketDevice, VZVirtioSocketDeviceConfiguration,
-    VZVirtualMachine, VZVirtualMachineConfiguration, VZVirtualMachineState,
+    VZVirtioSocketListener, VZVirtioSocketListenerDelegate, VZVirtualMachine,
+    VZVirtualMachineConfiguration, VZVirtualMachineState,
 };
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::Path;
@@ -269,6 +273,11 @@ pub struct Guest {
     /// above dup. Main-thread only, so they are not in the Arcs.
     _agent_connection: Option<Retained<VZVirtioSocketConnection>>,
     _shell_connection: Option<Retained<VZVirtioSocketConnection>>,
+    /// The proxy-mode listener and its delegate, held so the weak
+    /// `setDelegate` reference never dangles while the VM runs. `None`
+    /// unless [`Self::attach_proxy_listener`] was called.
+    _proxy_listener: Option<Retained<VZVirtioSocketListener>>,
+    _proxy_delegate: Option<Retained<ProxyListenerDelegate>>,
 }
 
 /// The vsock port the guest's agent listens on.
@@ -280,6 +289,99 @@ pub const AGENT_VSOCK_PORT: u32 = 42424;
 /// attaches here). Separate from the agent port so exec and shell never
 /// share a stream.
 pub const SHELL_VSOCK_PORT: u32 = 42425;
+
+/// The delegate behind the proxy-mode vsock listener.
+///
+/// In proxy mode the guest has no network device; this listener on
+/// [`crate::proxy::PROXY_VSOCK_PORT`] is its only route to the host, and
+/// every accepted connection is handed to [`crate::proxy::serve`], which
+/// enforces the allowlist per CONNECT. The policy travels in the ivar
+/// because the delegate is created before the listener is attached.
+struct ProxyListenerDelegateIvars {
+    policy: Arc<crate::decide::Policy>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements; the delegate does
+    // not implement Drop.
+    #[unsafe(super = NSObject)]
+    #[ivars = ProxyListenerDelegateIvars]
+    struct ProxyListenerDelegate;
+
+    // SAFETY: NSObjectProtocol has no safety requirements.
+    unsafe impl NSObjectProtocol for ProxyListenerDelegate {}
+
+    impl ProxyListenerDelegate {
+        // The selector MUST be registered inside `define_class!`: only here
+        // does `#[unsafe(method(...))]` exist, and only with it does the ObjC
+        // runtime find the method — a bare trait impl satisfies the type
+        // system but VZ never calls it (measured: the guest's vsock connect
+        // was RESET, not refused, when this lived outside the macro).
+        //
+        // SAFETY: the selector and signature match the protocol's declaration.
+        // The return is `Bool`, not `bool` — the macro's trampoline speaks
+        // ObjC; the plain-`bool` trait impl below forwards to this.
+        #[unsafe(method(listener:shouldAcceptNewConnection:fromSocketDevice:))]
+        unsafe fn accept_proxy_connection(
+            &self,
+            _listener: &VZVirtioSocketListener,
+            connection: &VZVirtioSocketConnection,
+            _socket_device: &VZVirtioSocketDevice,
+        ) -> objc2::runtime::Bool {
+            // The fd is owned by `connection` and closed when the framework
+            // releases it, so dup FIRST: the dup shares the open file
+            // description and stays usable afterwards — the same trick
+            // `try_connect_port` uses to keep its fd past the completion.
+            let raw = unsafe { connection.fileDescriptor() };
+            let dup = unsafe { libc::dup(raw) };
+            if dup < 0 {
+                return false.into();
+            }
+            // SAFETY: `dup` succeeded, so the fd is owned by this thread.
+            let stream = unsafe { std::fs::File::from_raw_fd(dup) };
+            let policy = self.ivars().policy.clone();
+            let _ = std::thread::Builder::new()
+                .name("rachna-proxy".to_owned())
+                .spawn(move || {
+                    // Every connection is a policy decision: serve() reads the
+                    // CONNECT line and answers 200 or 403 from the allowlist.
+                    let _ = crate::proxy::serve(stream, &policy);
+                });
+            true.into()
+        }
+    }
+);
+
+// SAFETY: the method forwards to the selector registered on the class above.
+unsafe impl VZVirtioSocketListenerDelegate for ProxyListenerDelegate {
+    unsafe fn listener_shouldAcceptNewConnection_fromSocketDevice(
+        &self,
+        listener: &VZVirtioSocketListener,
+        connection: &VZVirtioSocketConnection,
+        socket_device: &VZVirtioSocketDevice,
+    ) -> bool {
+        // SAFETY: same arguments, same semantics; the class method does the
+        // work, this impl only adapts `Bool` to `bool` for the trait. The
+        // `Sel` is the selector the macro expects as the hidden first arg.
+        unsafe {
+            self.accept_proxy_connection(
+                objc2::sel!(listener:shouldAcceptNewConnection:fromSocketDevice:),
+                listener,
+                connection,
+                socket_device,
+            )
+        }
+        .as_bool()
+    }
+}
+
+impl ProxyListenerDelegate {
+    fn new(policy: Arc<crate::decide::Policy>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(ProxyListenerDelegateIvars { policy });
+        // SAFETY: the signature of NSObject's `init` is correct.
+        unsafe { msg_send![super(this), init] }
+    }
+}
 
 impl std::fmt::Debug for Guest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -637,6 +739,8 @@ impl Guest {
                 shell: Arc::new(Mutex::new(None)),
                 _agent_connection: None,
                 _shell_connection: None,
+                _proxy_listener: None,
+                _proxy_delegate: None,
             })
         }
     }
@@ -834,6 +938,76 @@ impl Guest {
                 "the guest did not answer on vsock port {port} — the image may \
                  not expose it yet"
             ))),
+        }
+    }
+
+    /// Attaches the host-side CONNECT-proxy listener on vsock port
+    /// [`crate::proxy::PROXY_VSOCK_PORT`].
+    ///
+    /// Proxy mode (rootless allowlist): the guest has NO network device, so
+    /// this listener is its only route out, and every accepted connection
+    /// is answered by [`crate::proxy::serve`], which enforces the policy
+    /// per CONNECT. Call before [`Self::start`] so a guest that connects
+    /// during boot is never refused for a missing listener.
+    ///
+    /// # Errors
+    ///
+    /// [`VmError::Invalid`] when the VM has no virtio socket device.
+    pub fn attach_proxy_listener(&mut self, policy: &crate::decide::Policy) -> Result<(), VmError> {
+        let policy = Arc::new(policy.clone());
+        // `on_queue` requires its return to be Send, and `Retained` is not —
+        // so, as in `try_connect_port`, only raw pointers cross the queue and
+        // the objects are rebuilt here, on the thread that stores them. Each
+        // pointer was produced by `into_raw`, which transfers the +1 retain.
+        let attached = self.on_queue(move |vm| -> Result<(usize, usize), VmError> {
+            // SAFETY: on the VM queue (`02` §6.2), as try_connect_port.
+            let devices = unsafe { vm.socketDevices() };
+            let Some(device) = devices.firstObject() else {
+                return Err(VmError::Invalid("the VM has no socket device".to_owned()));
+            };
+            // The only socket device this configuration attaches is the
+            // virtio one; a failure reports rather than panics.
+            let Ok(device) = Retained::<VZSocketDevice>::downcast::<VZVirtioSocketDevice>(device)
+            else {
+                return Err(VmError::Invalid(
+                    "the socket device is not a virtio one".to_owned(),
+                ));
+            };
+            // SAFETY: plain `new` on a fresh listener object.
+            let listener = unsafe { VZVirtioSocketListener::new() };
+            let delegate = ProxyListenerDelegate::new(policy);
+            // SAFETY: setDelegate is a WEAK reference, so the delegate
+            // must outlive the listener — both are stored on the Guest
+            // below, delegate included.
+            unsafe { listener.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+            // SAFETY: on the VM queue; the port is host-chosen (`01` §2.5).
+            unsafe { device.setSocketListener_forPort(&listener, crate::proxy::PROXY_VSOCK_PORT) };
+            Ok((
+                Retained::into_raw(listener) as usize,
+                Retained::into_raw(delegate) as usize,
+            ))
+        });
+        match attached {
+            // SAFETY: each pointer came from `into_raw` above and is consumed
+            // exactly once here; the retains keep the objects alive while
+            // stored on the Guest.
+            Ok((listener_ptr, delegate_ptr)) => {
+                let listener =
+                    unsafe { Retained::<VZVirtioSocketListener>::from_raw(listener_ptr as *mut _) };
+                let delegate =
+                    unsafe { Retained::<ProxyListenerDelegate>::from_raw(delegate_ptr as *mut _) };
+                match (listener, delegate) {
+                    (Some(listener), Some(delegate)) => {
+                        self._proxy_listener = Some(listener);
+                        self._proxy_delegate = Some(delegate);
+                        Ok(())
+                    }
+                    _ => Err(VmError::Invalid(
+                        "the proxy listener could not be recovered".to_owned(),
+                    )),
+                }
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -1405,6 +1579,7 @@ mod tests {
             console_log: std::path::PathBuf::from("/tmp/rachna-test-console.log"),
             api_socket: std::path::PathBuf::from("/tmp/rachna-test-api.sock"),
             network: None,
+            proxy: false,
         };
         match Guest::new(&launch) {
             Err(VmError::Missing(path)) => {

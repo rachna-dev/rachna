@@ -47,22 +47,12 @@ pub enum Invocation {
     },
 }
 
-/// A change to `rachna.nix` that a verb is asking for.
+/// A `rachna` subcommand.
 ///
-/// `00` §5.3 lists seven verbs that all do the same thing — `revoke`,
-/// `expose`, `unexpose`, `add`, `port`, `set` and `secret` — and the reason
-/// they are one type rather than seven `Command` variants is that they share
-/// the part that is hard. Rule 2 of §5.3 applies to every one of them:
-///
-/// > Surgical, comment-preserving edits via an rnix CST — not AST
-/// > re-printing. If the file uses a construct that can't be safely modified,
-/// > **refuse and print the snippet to paste.** Never silently rewrite.
-///
-/// Seven variants would mean seven places to get that refusal wrong. One type
-/// means the editor and the fallback snippet are written once.
-///
-/// # Why these are not in `Command` individually
-////// A `rachna` subcommand.
+/// The edit verbs (`allow`/`revoke`/`expose`/`add`/`set`/`secret`) are
+/// deliberately ABSENT: `00` §5.3's CST editor is not built, and a verb that
+/// cannot edit safely must not exist — an unknown verb is refused with
+/// "rachna does not edit rachna.nix; edit the file by hand".
 ///
 /// `00-PRODUCT.md` §5.2 lists the surface. Only the verbs reachable without a
 /// hypervisor are represented so far — the rest land with the backend, and

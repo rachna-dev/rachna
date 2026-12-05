@@ -368,15 +368,16 @@ mod commands {
             "  environment.packages = [ ];\n",
             "\n",
             "  # What it is ALLOWED to do. `none` = no network device at all\n",
-            "  # (deny-by-default is structural). `allowlist` enforces a list on\n",
-            "  # the data path — but on macOS that needs root (/dev/bpf), so a\n",
-            "  # stock Mac cannot enforce it and refuses to start with it.\n",
-            "  tier = \"none\";\n",
+            "  # (deny-by-default is structural). `allowlist` enforces the list\n",
+            "  # below per connection, host-side: on macOS the guest has no\n",
+            "  # network device at all and reaches the network only through a\n",
+            "  # CONNECT proxy rachna runs — no root needed. On Linux the list\n",
+            "  # is enforced on the data path (needs the tap helper).\n",
+            "  tier = \"allowlist\";\n",
             "  profile = \"development\";\n",
             "  # The Nix binary cache, so `nix` inside the guest can fetch\n",
-            "  # packages. Uncomment to allow it — needs root on macOS (see\n",
-            "  # above), works unprivileged on Linux.\n",
-            "  # network.allow = [ \"cache.nixos.org:443\" ];\n",
+            "  # packages. Delete or extend this list to change what is allowed.\n",
+            "  network.allow = [ \"cache.nixos.org:443\" ];\n",
             "}\n",
         );
         match std::fs::write(&file, template) {
@@ -809,7 +810,7 @@ mod commands {
                 if let Err(error) = run::accept(&context, &policy, now_millis()) {
                     return report(&error);
                 }
-                return launch_or_supervise(&context, &policy, &exec, supervise);
+                return launch_or_supervise(&context, &policy, &exec, supervise, gate.proxy);
             }
             print!("{prompt}");
             match read_answer() {
@@ -863,7 +864,7 @@ mod commands {
         // `--supervise` means "I am the held-open process"; a plain
         // `start` spawns one and returns. The gate above runs either way,
         // so a supervisor cannot be a way around it.
-        launch_or_supervise(&context, &policy, &exec, supervise)
+        launch_or_supervise(&context, &policy, &exec, supervise, gate.proxy)
     }
 
     /// Either holds the guest or spawns something that does.
@@ -877,6 +878,7 @@ mod commands {
         policy: &rachna::decide::Policy,
         exec: &rachna::exec::ExecSpec,
         supervise: bool,
+        proxy: bool,
     ) -> ExitCode {
         // BUILT HERE, IN THE PARENT, BEFORE ANY FORK — so the fetch and
         // assembly logs stream to the user's terminal instead of landing
@@ -916,7 +918,7 @@ mod commands {
         // platform the function exists for.
         #[cfg(not(target_os = "macos"))]
         let _ = supervise;
-        launch_approved(context, policy, exec)
+        launch_approved(context, policy, exec, proxy)
     }
 
     /// The declared `environment.variables` NAMES, as one line of the gate.
@@ -969,6 +971,7 @@ mod commands {
         context: &run::Context,
         policy: &rachna::decide::Policy,
         exec: &rachna::exec::ExecSpec,
+        proxy: bool,
     ) -> ExitCode {
         use rachna::backend::macos_vm::Guest;
         use rachna::boot::{launch_for, provision_root, provision_state};
@@ -1009,8 +1012,8 @@ mod commands {
             &paths,
             &context.project_dir,
             &context.home,
-            root,
-            state,
+            rachna::boot::Volumes { root, state },
+            proxy,
         );
         // THE EXCLUSION CHECK, before anything is mounted.
         //
@@ -1143,6 +1146,18 @@ mod commands {
                 return ExitCode::from(REFUSED);
             }
         };
+
+        // THE PROXY LISTENER, before the guest starts. Proxy mode has NO
+        // network device, so this vsock listener is the guest's only route
+        // to the outside — every connection lands in `proxy::serve`, which
+        // enforces the allowlist per CONNECT. Set before start so a guest
+        // that connects during boot is never refused for a missing listener.
+        if plan.proxy {
+            if let Err(error) = guest.attach_proxy_listener(policy) {
+                eprintln!("rachna: cannot attach the proxy listener: {error}");
+                return ExitCode::from(FAILED);
+            }
+        }
 
         // THE NETWORK BROKER, before the guest starts: when the tier permits
         // network, `plan` carries the host end of the socketpair the guest's
@@ -1842,6 +1857,7 @@ mod commands {
         _context: &run::Context,
         _policy: &rachna::decide::Policy,
         _exec: &rachna::exec::ExecSpec,
+        _proxy: bool,
     ) -> ExitCode {
         eprintln!(
             "rachna: the Linux launch path needs the guest bundle from \
