@@ -89,8 +89,13 @@ reworked.)
 Downloading the binary in a **browser** instead will get you a macOS malware
 dialog — `rachna` links Virtualization.framework, which Gatekeeper
 scrutinises when no Developer ID vouches for it. `curl` does not set the
-quarantine attribute, so the installer sidesteps that; if you do download it
-by hand, run `xattr -d com.apple.quarantine rachna` first.
+quarantine attribute, so the installer normally needs nothing extra — and if
+the binary *is* quarantined (browser download first), `install.sh` prints why
+and removes the mark itself. Removing it needs **no password**: the binary
+lives in your home (`~/.local/bin`), which you own; only a root-owned prefix
+like `/usr/local/bin` would ask for one (`sudo xattr -d
+com.apple.quarantine /usr/local/bin/rachna`). The brew tap needs none of
+this — a brew-installed binary is never quarantined.
 
 ## Building from source
 
@@ -278,8 +283,6 @@ file by hand; an unknown verb says so. A change while the VM runs is detected an
 by `status` (never auto-applied); restart to apply it, and the gate asks again if the
 change widens the grants.
 
-**Config & audit** (parsed, **not built yet**, exit 70): `config inspect|diff|validate`,
-`doctor`, `audit [--narrow] [--ci]`, `explain <run-id>`.
 
 Port forwarding and secret placeholders are live: `ports = [ { guest = 6379; host = 6379; } ]`
 binds **127.0.0.1** on the host and relays to the guest over vsock (no host

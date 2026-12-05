@@ -23,7 +23,10 @@ const USAGE: u8 = 64;
 /// Something this build cannot do yet.
 ///
 /// A real exit code rather than a panic: a user on a half-built tool should
-/// get a sentence, and `todo!()` would give them a backtrace.
+/// get a sentence, and `todo!()` would give them a backtrace. Only the
+/// non-macOS launch stub uses it (macOS has no unimplemented verb left), so
+/// it is compiled there only — an unused constant fails the gate.
+#[cfg(not(target_os = "macos"))]
 const UNIMPLEMENTED: u8 = 70;
 
 // Reserved, deliberately not defined yet: a `DENIED` code for "the command
@@ -48,8 +51,6 @@ fn main() -> ExitCode {
 }
 
 fn run(command: Command) -> ExitCode {
-    // Captured before the match, because the arms below move `command`.
-    let verb = command.verb();
     match command {
         Command::Version => {
             println!("rachna {}", rachna::version());
@@ -68,37 +69,6 @@ fn run(command: Command) -> ExitCode {
         Command::Status => commands::status(),
         Command::Exec { command } => commands::exec(&command),
         Command::Run { name } => commands::run(&name),
-        // Everything below still needs work that has not landed. Naming them
-        // individually rather than with a catch-all so adding one is a
-        // compile error here, not a silently-missing verb.
-        //
-        // Split by WHAT they wait on, because the Edit arm above exists
-        // precisely so a stub does not name the wrong missing piece, and a
-        // single message for all four did exactly that: it blamed the
-        // backend for `audit` and `explain`, which only read the store.
-        Command::Doctor => {
-            eprintln!(
-                "rachna: `doctor` is not built yet — it reports what this \
-                 backend can enforce, and the capability probes it would \
-                 read are still being written (01 §2.6)"
-            );
-            ExitCode::from(UNIMPLEMENTED)
-        }
-        Command::Config { .. } => {
-            eprintln!(
-                "rachna: `{verb}` is not built yet — it reads rachna.nix, \
-                 which works; what is missing is the rendering (00 §5.2)"
-            );
-            ExitCode::from(UNIMPLEMENTED)
-        }
-        Command::Audit { .. } | Command::Explain { .. } => {
-            eprintln!(
-                "rachna: `{verb}` is not built yet — it reports what a run \
-                 was denied, and nothing records denials yet because there \
-                 is no broker in the data path (01 §7 step 9)"
-            );
-            ExitCode::from(UNIMPLEMENTED)
-        }
     }
 }
 

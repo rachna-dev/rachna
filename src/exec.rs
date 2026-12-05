@@ -51,8 +51,8 @@ use crate::config::{type_of as json_type, ConfigError};
 pub struct ExecSpec {
     /// nixpkgs attribute paths, in the order written.
     ///
-    /// Order is preserved rather than sorted, so `rachna config inspect`
-    /// shows the user their own list back.
+    /// Order is preserved rather than sorted, so the user sees their own
+    /// list back in the start summary.
     pub packages: Vec<String>,
     /// Environment variables for the project's processes.
     ///
@@ -215,8 +215,8 @@ fn packages(
 
 /// `environment.variables = { NODE_ENV = "development"; };`
 ///
-/// Sorted by name so declaration order does not fork the image cache, and
-/// so `config inspect` has a stable order to print.
+/// Sorted by name so declaration order does not fork anything downstream,
+/// and the start summary has a stable order to print.
 fn variables(
     environment: Option<&serde_json::Map<String, serde_json::Value>>,
     errors: &mut Vec<ConfigError>,
@@ -557,7 +557,7 @@ mod tests {
 
     #[test]
     fn packages_keep_the_order_they_were_written_in() {
-        // So `config inspect` shows the user their own list back.
+        // So the start summary shows the user their own list back.
         let exec = spec(&with(
             r#""environment": { "packages": ["zlib", "nodejs_22", "atuin"] }"#,
         ));
@@ -602,8 +602,8 @@ mod tests {
     #[test]
     fn a_bad_element_does_not_discard_the_good_ones() {
         // Errors accumulate (`00` §3.3): both problems are reported, and
-        // the valid packages still parse so `config inspect` can show what
-        // it understood.
+        // the valid packages still parse so the summary can show what it
+        // understood.
         let found = errors(&with(
             r#""environment": { "packages": ["jq", 7, "ripgrep", 8] }"#,
         ));
@@ -705,8 +705,8 @@ mod tests {
 
     #[test]
     fn a_disabled_service_is_kept_rather_than_dropped() {
-        // Kept so `config inspect` can show it and so the closure key
-        // distinguishes it — dropping it would make `enable = false`
+        // Kept so the start summary can show it — dropping it would make
+        // `enable = false`
         // indistinguishable from deleting the block, which is not what the
         // user wrote.
         let exec = spec(&with(r#""services": { "redis": { "enable": false } }"#));

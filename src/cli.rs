@@ -118,14 +118,6 @@ pub enum Command {
     /// `rachna run <name>` — run a declared `entrypoints.<name>` in the
     /// running environment. Same channel as [`Command::Exec`].
     Run { name: String },
-    /// `rachna doctor`
-    Doctor,
-    /// `rachna config inspect | diff | validate`
-    Config { action: ConfigAction },
-    /// `rachna audit [--narrow] [--ci]`
-    Audit { narrow: bool, ci: bool },
-    /// `rachna explain <run-id>`
-    Explain { run_id: String },
     /// `rachna --version`
     Version,
     /// `rachna --help` or no arguments.
@@ -133,39 +125,6 @@ pub enum Command {
 }
 
 impl Command {
-    /// Whether running this verb would refuse because it is not built.
-    ///
-    /// A verb can **parse and then exit 70**, which is the hole that let the
-    /// first-run prompt advertise `rachna revoke`: the test behind that
-    /// prompt asserted the parser accepted every command it offered, and
-    /// `revoke` does — then `main` prints "not built yet". Running it was
-    /// the only way to find out.
-    ///
-    /// So the prompts assert against this instead. `00` §3.3 asks that a
-    /// message name an action the user can take; naming one that fails
-    /// spends their trust rather than their time.
-    ///
-    /// An explicit match, so building a verb means deleting its arm here
-    /// and a new verb must be classified rather than silently counted as
-    /// working.
-    #[must_use]
-    pub const fn is_unimplemented(&self) -> bool {
-        match *self {
-            Self::Doctor | Self::Config { .. } | Self::Audit { .. } | Self::Explain { .. } => true,
-            Self::Init { .. }
-            | Self::Start { .. }
-            | Self::Stop
-            | Self::Suspend { .. }
-            | Self::Resume { .. }
-            | Self::Snapshots
-            | Self::Status
-            | Self::Exec { .. }
-            | Self::Run { .. }
-            | Self::Version
-            | Self::Help => false,
-        }
-    }
-
     /// The verb a user typed to get here.
     ///
     /// Lives on the type rather than in `main.rs`, which is where it started.
@@ -173,8 +132,8 @@ impl Command {
     /// process, so the only caller could not observe the return value and
     /// every mutant replacing it with a constant survived. Here the
     /// round-trip against [`Invocation::from_argv`] kills them — the same
-    /// shape as [`ConfigAction::as_str`], and the same conclusion as the
-    /// wrappers deleted for being indistinguishable from constants.
+    /// conclusion as the wrappers deleted for being indistinguishable from
+    /// constants.
     #[must_use]
     pub const fn verb(&self) -> &'static str {
         match self {
@@ -187,49 +146,9 @@ impl Command {
             Self::Status => "status",
             Self::Exec { .. } => "exec",
             Self::Run { .. } => "run",
-            Self::Doctor => "doctor",
-            Self::Config { action } => match action {
-                ConfigAction::Inspect => "config inspect",
-                ConfigAction::Diff => "config diff",
-                ConfigAction::Validate => "config validate",
-            },
-            Self::Audit { .. } => "audit",
-            Self::Explain { .. } => "explain",
             Self::Version => "--version",
             Self::Help => "--help",
         }
-    }
-}
-
-/// What `rachna config` was asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigAction {
-    /// The fully-evaluated effective config.
-    Inspect,
-    /// Live runtime versus the file.
-    Diff,
-    /// Check without applying.
-    Validate,
-}
-
-impl ConfigAction {
-    /// Every action.
-    pub const ALL: [Self; 3] = [Self::Inspect, Self::Diff, Self::Validate];
-
-    /// The word a user types.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Inspect => "inspect",
-            Self::Diff => "diff",
-            Self::Validate => "validate",
-        }
-    }
-
-    /// Parses the word.
-    #[must_use]
-    pub fn parse(word: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|action| action.as_str() == word)
     }
 }
 
@@ -462,10 +381,6 @@ const COMMANDS: &[&str] = &[
     "resume",
     "snapshots",
     "status",
-    "doctor",
-    "config",
-    "audit",
-    "explain",
 ];
 
 fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
@@ -491,10 +406,6 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         "status" => expect_no_args("status", rest, Command::Status),
         "exec" => parse_exec(rest),
         "run" => parse_run(rest),
-        "doctor" => expect_no_args("doctor", rest, Command::Doctor),
-        "config" => parse_config(rest),
-        "audit" => parse_audit(rest),
-        "explain" => parse_explain(rest),
         other => Err(CliError::UnknownCommand {
             given: other.to_owned(),
             suggestion: nearest_command(other),
@@ -586,42 +497,6 @@ fn parse_named(verb: &'static str, args: &[OsString]) -> Result<Command, CliErro
     })
 }
 
-fn parse_config(args: &[OsString]) -> Result<Command, CliError> {
-    let Some(word) = args.first() else {
-        return Err(CliError::MissingArgument {
-            command: "config",
-            what: "one of inspect, diff, validate",
-        });
-    };
-    let action =
-        ConfigAction::parse(&word.to_string_lossy()).ok_or_else(|| CliError::UnknownCommand {
-            given: word.to_string_lossy().into_owned(),
-            suggestion: ConfigAction::ALL
-                .into_iter()
-                .map(ConfigAction::as_str)
-                .find(|known| known.starts_with(&word.to_string_lossy()[..1])),
-        })?;
-    expect_no_args("config", &args[1..], Command::Config { action })
-}
-
-fn parse_audit(args: &[OsString]) -> Result<Command, CliError> {
-    let mut narrow = false;
-    let mut ci = false;
-    for arg in args {
-        match arg.to_string_lossy().as_ref() {
-            "--narrow" => narrow = true,
-            "--ci" => ci = true,
-            flag => {
-                return Err(CliError::UnexpectedFlag {
-                    command: "audit",
-                    flag: flag.to_owned(),
-                })
-            }
-        }
-    }
-    Ok(Command::Audit { narrow, ci })
-}
-
 /// `rachna exec <command...>` — the words joined with spaces, because the
 /// command runs through the guest's shell (`00` §5.1) and `exec npm run dev`
 /// is one line, not three arguments.
@@ -655,18 +530,6 @@ fn parse_run(args: &[OsString]) -> Result<Command, CliError> {
         .ok_or(CliError::NotUtf8 { command: "run" })?
         .to_owned();
     expect_no_args("run", &args[1..], Command::Run { name })
-}
-
-fn parse_explain(args: &[OsString]) -> Result<Command, CliError> {
-    let run_id = args.first().ok_or(CliError::MissingArgument {
-        command: "explain",
-        what: "a run id",
-    })?;
-    let run_id = run_id
-        .to_str()
-        .ok_or(CliError::NotUtf8 { command: "explain" })?
-        .to_owned();
-    expect_no_args("explain", &args[1..], Command::Explain { run_id })
 }
 
 fn expect_no_args(
@@ -723,9 +586,8 @@ ENVIRONMENT
   init [--template <url>]   write a starting rachna.nix
   start                     start or resume, then at a terminal drop you
                             into the guest shell (exit leaves it running;
-                            `rachna stop` stops it). Builds the project's
-                            guest image first if rachna.nix declares
-                            packages and none is built yet. Shows what
+                            `rachna stop` stops it). Installs declared
+                            packages inside the guest at boot. Shows what
                             rachna.nix permits every time; at a terminal
                             asks for `a` when the grants are new or wider,
                             and with no terminal (CI/pipeline) accepts
@@ -737,20 +599,10 @@ ENVIRONMENT
   status                    what is running, and what it is allowed
   exec <command>            run a command in the RUNNING environment
   run <name>                run a declared entrypoints.<name> in it
-  doctor                    check this host, and verify enforcement
 
 TOOL SHIMS  (symlink rachna as the tool's name, e.g. ~/.rachna/bin/rust-analyzer)
   <tool> [args...]          run an EXPOSED tool (tools.expose in rachna.nix)
                             inside the RUNNING environment, arguments verbatim
-
-CONFIG
-  config inspect            the effective config, with defaults visible
-  config diff               live runtime versus the file
-  config validate           check without applying
-
-AUDIT
-  audit [--narrow] [--ci]   find unused and over-broad grants
-  explain <run-id>          every decision in one run
 
   --version                 print the version
   --help                    this text
@@ -887,12 +739,12 @@ mod tests {
         // commands by hand and then failed to notice seven verbs being added,
         // which is the exact drift it exists to prevent: a test with its own
         // copy of the list only checks the copy.
-        // 11 = the lifecycle verbs after the eight rachna.nix-editing
-        // verbs were deliberately removed (the file is the only authority;
-        // no command edits it). The bound exists to catch dispatch and
+        // 7 = the lifecycle verbs after the eight rachna.nix-editing verbs
+        // and the four stub verbs (doctor/config/audit/explain) were
+        // deliberately removed. The bound exists to catch dispatch and
         // COMMANDS drifting apart, not to pin a product decision.
         assert!(
-            COMMANDS.len() >= 11,
+            COMMANDS.len() >= 7,
             "COMMANDS has shrunk to {}; is dispatch still reading it?",
             COMMANDS.len()
         );
@@ -933,9 +785,6 @@ mod tests {
             "resume",
             "snapshots",
             "status",
-            "doctor",
-            "audit",
-            "explain",
             "allow",
             "revoke",
             "expose",
@@ -948,9 +797,7 @@ mod tests {
             let Ok(Invocation::Rachna(command)) = parse(&["rachna", word]) else {
                 continue;
             };
-            // `verb()` may be more specific than the word typed (`config
-            // inspect`), so the first token is what has to be listed.
-            let primary = command.verb().split(' ').next().unwrap_or(command.verb());
+            let primary = command.verb();
             assert!(
                 COMMANDS.contains(&primary),
                 "the parser accepts `{primary}` but COMMANDS omits it, so it is \
@@ -958,21 +805,11 @@ mod tests {
             );
         }
 
-        // The flags and sub-actions, which are as easy to forget as a verb
-        // and more confusing to omit.
-        for action in ConfigAction::ALL {
-            let phrase = format!("config {}", action.as_str());
-            assert!(
-                text.contains(&phrase),
-                "`{phrase}` parses but is undocumented in help"
-            );
-        }
-        for flag in ["--template", "--narrow", "--ci"] {
-            assert!(
-                text.contains(flag),
-                "`{flag}` is accepted but undocumented in help"
-            );
-        }
+        // The flag, which is as easy to forget as a verb.
+        assert!(
+            text.contains("--template"),
+            "`--template` is accepted but undocumented in help"
+        );
         // Both long-form switches, which have no verb to carry them.
         for switch in ["--version", "--help"] {
             assert!(text.contains(switch), "`{switch}` is undocumented");
@@ -1039,59 +876,6 @@ mod tests {
     }
 
     #[test]
-    fn the_unimplemented_verbs_are_exactly_the_stubs() {
-        // `is_unimplemented` feeds the review prompt's "does this command
-        // actually work" check (summary.rs), so a constant `false` would let
-        // the prompt advertise a verb that exits 70. Pin every variant.
-        for (cmd, unimplemented) in [
-            (Command::Init { template: None }, false),
-            (Command::Start { supervise: false }, false),
-            (Command::Stop, false),
-            (Command::Suspend { name: None }, false),
-            (Command::Resume { name: None }, false),
-            (Command::Snapshots, false),
-            (Command::Status, false),
-            (Command::Version, false),
-            (Command::Help, false),
-            // same path when packages are declared and no image is built.
-            (
-                Command::Exec {
-                    command: "true".to_owned(),
-                },
-                false,
-            ),
-            (
-                Command::Run {
-                    name: "dev".to_owned(),
-                },
-                false,
-            ),
-            (Command::Doctor, true),
-            (
-                Command::Config {
-                    action: ConfigAction::Inspect,
-                },
-                true,
-            ),
-            (
-                Command::Audit {
-                    narrow: false,
-                    ci: false,
-                },
-                true,
-            ),
-            (
-                Command::Explain {
-                    run_id: "run/x".to_owned(),
-                },
-                true,
-            ),
-        ] {
-            assert_eq!(cmd.is_unimplemented(), unimplemented, "{cmd:?}");
-        }
-    }
-
-    #[test]
     fn help_states_where_authority_lives() {
         // `00` §3.1: rachna.nix is the only authority. The help text is where
         // most users meet that claim, so it is pinned rather than left to
@@ -1117,24 +901,16 @@ mod tests {
             Command::Init { template: None },
             Command::Start { supervise: false },
             Command::Stop,
+            Command::Suspend { name: None },
+            Command::Resume { name: None },
+            Command::Snapshots,
             Command::Status,
-            Command::Doctor,
-            Command::Config {
-                action: ConfigAction::Inspect,
-            },
-            Command::Config {
-                action: ConfigAction::Diff,
-            },
-            Command::Config {
-                action: ConfigAction::Validate,
-            },
             Command::Version,
             Command::Help,
         ];
         for original in commands {
             let verb = original.verb();
-            // `config inspect` is two words, and a verb has to be typeable.
-            let typed: Vec<&str> = core::iter::once("rachna").chain(verb.split(' ')).collect();
+            let typed: Vec<&str> = core::iter::once("rachna").chain([verb]).collect();
             let reparsed = command(&typed);
             assert_eq!(
                 reparsed.verb(),
@@ -1143,9 +919,14 @@ mod tests {
             );
         }
 
-        // The two verbs that need an argument, checked separately because
-        // they cannot round-trip from the verb alone.
-        assert_eq!(command(&["rachna", "explain", "run/x"]).verb(), "explain");
+        // The verbs that need an argument, checked separately because they
+        // cannot round-trip from the verb alone.
+        assert_eq!(command(&["rachna", "exec", "true"]).verb(), "exec");
+        assert_eq!(command(&["rachna", "run", "dev"]).verb(), "run");
+        assert_eq!(
+            command(&["rachna", "suspend", "pre-upgrade"]).verb(),
+            "suspend"
+        );
 
         // And no two commands share a name, which is what makes the verb
         // usable in a message at all.
@@ -1153,23 +934,15 @@ mod tests {
             Command::Init { template: None },
             Command::Start { supervise: false },
             Command::Stop,
+            Command::Suspend { name: None },
+            Command::Resume { name: None },
+            Command::Snapshots,
             Command::Status,
-            Command::Doctor,
-            Command::Config {
-                action: ConfigAction::Inspect,
+            Command::Exec {
+                command: "true".to_owned(),
             },
-            Command::Config {
-                action: ConfigAction::Diff,
-            },
-            Command::Config {
-                action: ConfigAction::Validate,
-            },
-            Command::Audit {
-                narrow: false,
-                ci: false,
-            },
-            Command::Explain {
-                run_id: "r".to_owned(),
+            Command::Run {
+                name: "dev".to_owned(),
             },
             Command::Version,
             Command::Help,
@@ -1226,18 +999,27 @@ mod tests {
         );
         assert_eq!(command(&["rachna", "stop"]), Command::Stop);
         assert_eq!(command(&["rachna", "status"]), Command::Status);
-        assert_eq!(command(&["rachna", "doctor"]), Command::Doctor);
+        assert_eq!(command(&["rachna", "snapshots"]), Command::Snapshots);
         assert_eq!(
-            command(&["rachna", "audit", "--narrow", "--ci"]),
-            Command::Audit {
-                narrow: true,
-                ci: true
+            command(&["rachna", "suspend"]),
+            Command::Suspend { name: None }
+        );
+        assert_eq!(
+            command(&["rachna", "resume", "pre-upgrade"]),
+            Command::Resume {
+                name: Some("pre-upgrade".to_owned())
             }
         );
         assert_eq!(
-            command(&["rachna", "explain", "run/a3f2"]),
-            Command::Explain {
-                run_id: "run/a3f2".to_owned()
+            command(&["rachna", "exec", "npm", "run", "dev"]),
+            Command::Exec {
+                command: "npm run dev".to_owned()
+            }
+        );
+        assert_eq!(
+            command(&["rachna", "run", "dev"]),
+            Command::Run {
+                name: "dev".to_owned()
             }
         );
     }
@@ -1318,18 +1100,6 @@ mod tests {
     }
 
     #[test]
-    fn every_config_action_parses_and_round_trips() {
-        for action in ConfigAction::ALL {
-            assert_eq!(
-                command(&["rachna", "config", action.as_str()]),
-                Command::Config { action }
-            );
-            assert_eq!(ConfigAction::parse(action.as_str()), Some(action));
-        }
-        assert_eq!(ConfigAction::parse("nonsense"), None);
-    }
-
-    #[test]
     fn version_and_help_are_recognised_in_every_spelling() {
         for spelling in [vec!["--version"], vec!["-V"]] {
             let mut parts = vec!["rachna"];
@@ -1352,8 +1122,8 @@ mod tests {
         for (typo, expected) in [
             ("statu", "status"),
             ("strt", "start"),
-            ("audi", "audit"),
-            ("explian", "explain"),
+            ("resum", "resume"),
+            ("snapsho", "snapshots"),
         ] {
             match parse(&["rachna", typo]) {
                 Err(CliError::UnknownCommand {
@@ -1425,8 +1195,7 @@ mod tests {
         for parts in [
             vec!["rachna", "stop", "--force"],
             vec!["rachna", "status", "extra"],
-            vec!["rachna", "doctor", "--ide"],
-            vec!["rachna", "explain", "run/1", "extra"],
+            vec!["rachna", "snapshots", "--all"],
         ] {
             assert!(
                 matches!(parse(&parts), Err(CliError::UnexpectedFlag { .. })),
@@ -1445,9 +1214,9 @@ mod tests {
             })
         ));
         assert!(matches!(
-            parse(&["rachna", "audit", "--accept"]),
+            parse(&["rachna", "snapshots", "--narrow"]),
             Err(CliError::UnexpectedFlag {
-                command: "audit",
+                command: "snapshots",
                 ..
             })
         ));
@@ -1459,28 +1228,6 @@ mod tests {
             parse(&["rachna", "init", "--template"]),
             Err(CliError::MissingArgument {
                 command: "init",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn config_needs_an_action() {
-        assert!(matches!(
-            parse(&["rachna", "config"]),
-            Err(CliError::MissingArgument {
-                command: "config",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn explain_needs_a_run_id() {
-        assert!(matches!(
-            parse(&["rachna", "explain"]),
-            Err(CliError::MissingArgument {
-                command: "explain",
                 ..
             })
         ));
@@ -1505,7 +1252,7 @@ mod tests {
                 first: "--read-only",
                 second: "--read-write",
             },
-            CliError::NotUtf8 { command: "explain" },
+            CliError::NotUtf8 { command: "run" },
         ];
         for error in every {
             let message = error.to_string();
@@ -1520,19 +1267,18 @@ mod tests {
 
     #[test]
     fn a_non_utf8_value_is_refused_rather_than_silently_altered() {
-        // `17` §1: a lossy conversion does not round-trip, so a run-id or
-        // host that cannot be represented must be refused. Silently altering
-        // it would mean looking up a run that does not exist, or granting a
-        // host the user did not type.
+        // `17` §1: a lossy conversion does not round-trip, so a name that
+        // cannot be represented must be refused. Silently altering it would
+        // mean looking up an entrypoint that does not exist.
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt;
             let invalid = OsString::from_vec(vec![0x66, 0x80, 0x6f]);
-            let mut parts = argv(&["rachna", "explain"]);
+            let mut parts = argv(&["rachna", "run"]);
             parts.push(invalid);
             assert_eq!(
                 Invocation::from_argv(&parts),
-                Err(CliError::NotUtf8 { command: "explain" })
+                Err(CliError::NotUtf8 { command: "run" })
             );
         }
     }

@@ -5,8 +5,8 @@
 //! why that is necessary but insufficient:
 //!
 //! > That records what a backend **claims**. Nothing verified the claim at
-//! > runtime. So on `rachna doctor` **and on every `rachna start`**, Rachna
-//! > attempts the bypass and requires it to fail.
+//! > runtime. So on **every `rachna start`**, Rachna attempts the bypass
+//! > and requires it to fail.
 //!
 //! This module is that attempt, and its result is what decides
 //! [`State::Running`](crate::lifecycle::State::Running) versus
@@ -453,7 +453,7 @@ impl fmt::Display for Report {
         // `contains("rachna start")` passed it. There is now a test that
         // parses every command this block prints.
         writeln!(f, "  rachna stop && rachna start   # restart confined")?;
-        writeln!(f, "  rachna doctor                 # why this host cannot")
+        Ok(())
     }
 }
 
@@ -869,7 +869,6 @@ mod tests {
         assert!(text.contains("did not fail"), "{text}");
         // The offer.
         assert!(text.contains("rachna start"), "{text}");
-        assert!(text.contains("rachna doctor"), "{text}");
         // Only the failing boundary is listed: the three that held must not
         // add noise to the one that did not.
         for held in [

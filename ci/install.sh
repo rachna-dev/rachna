@@ -116,16 +116,39 @@ fi
 tar -C "$work" -xzf "$work/$archive"
 test -f "$work/rachna" || die "the archive did not contain a rachna binary"
 
+# ---- Gatekeeper ------------------------------------------------------------
+# A browser download carries com.apple.quarantine, and rachna links
+# Virtualization.framework with the com.apple.security.virtualization
+# entitlement — exactly the shape Gatekeeper's malware check stops when no
+# Developer ID vouches for it. curl does NOT set the attribute, so a
+# curl-fetched binary normally needs nothing here; this covers a fetch tool
+# that does. Checked on the DOWNLOADED file: `install` below replaces the
+# target and drops its xattrs, so the installed copy can never carry it.
+#
+# No password is asked for: files under $HOME are owned by the user, so
+# `xattr -d` succeeds unprivileged. Only a root-owned prefix would need sudo
+# — and that case is a browser-downloaded binary the user ran by hand, where
+# the README's manual `xattr -d` line applies.
+if [ "$os" = darwin ] && command -v xattr >/dev/null 2>&1 \
+   && xattr -l "$work/rachna" 2>/dev/null | grep -q com.apple.quarantine; then
+  printf '\n▸ the downloaded binary is marked "quarantined" (browser download).\n'
+  printf '  rachna links Virtualization.framework, which Gatekeeper blocks without\n'
+  printf '  a Developer ID — the "Apple could not verify" dialog.\n'
+  printf '  Removing the quarantine mark (no password needed: the file is in your home)...\n'
+  if xattr -d com.apple.quarantine "$work/rachna" 2>/dev/null; then
+    say "quarantine mark removed — rachna will run"
+  else
+    printf '  could not remove it automatically; run:\n'
+    printf '    xattr -d com.apple.quarantine %s/rachna\n' "$PREFIX"
+  fi
+fi
+
 # ---- install -------------------------------------------------------------
 
 mkdir -p "$PREFIX"
 install -m 0755 "$work/rachna" "$PREFIX/rachna"
 
 if [ "$os" = darwin ]; then
-  # Defensive: curl does not set this, but a browser or some GUI tools do,
-  # and the failure it produces is a malware dialog rather than an error.
-  xattr -d com.apple.quarantine "$PREFIX/rachna" 2>/dev/null || true
-
   # The entitlement is NOT optional: `VZVirtualMachine.init` throws without
   # it, so a binary missing it does not degrade — it dies on the first
   # `rachna start`. Checked here because a release that lost it would

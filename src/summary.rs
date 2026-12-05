@@ -551,9 +551,8 @@ pub fn review_prompt(summary: &AccessSummary, reason: Reason, interactive: bool)
         out.push_str("  no terminal — accepted automatically after this summary (CI/pipeline)\n");
         if summary.too_long_to_itemise() {
             out.push_str(&format!(
-                // NOT `rachna config inspect`: it parses and then exits 70
-                // (`01` §7). The file is the authority anyway, and reading
-                // it is the one instruction that cannot be unimplemented.
+                // The file is the authority, and reading it is the one
+                // instruction that cannot be unimplemented.
                 "  review in full:      rachna.nix   ({total} grants)\n"
             ));
         }
@@ -784,8 +783,8 @@ mod tests {
     #[test]
     fn a_summary_above_the_limit_rolls_up_rather_than_listing_everything() {
         // `00` §3.10c: above twelve entries the summary rolls up per
-        // category and points at `config inspect`. NOTHING implemented it —
-        // `too_long_to_itemise` gated only the prompt's `[l]` option, so a
+        // category and points at rachna.nix — there is no config verb,
+        // so a
         // 13-host config printed all thirteen and then offered to list them
         // again. Found by running one, not by reading the code.
         let many: Vec<Grant> = (1..=13)
@@ -998,17 +997,9 @@ mod tests {
                         "the prompt offers `{command}`, which the parser rejects: {:?}",
                         parsed.err()
                     );
-                    // AND it has to do something. Parsing was the only bar
-                    // here, and `rachna revoke` cleared it while exiting 70
-                    // — the prompt advertised a verb that is not built, and
-                    // only running it showed that.
-                    if let Ok(crate::cli::Invocation::Rachna(command)) = parsed {
-                        assert!(
-                            !command.is_unimplemented(),
-                            "the prompt offers `{command:?}`, which parses and then \
-                             refuses as not built yet"
-                        );
-                    }
+                    // The prompt only offers verbs that exist in the parser;
+                    // the stub verbs (doctor/config/audit/explain) were
+                    // deleted rather than advertised.
                 }
             }
         }

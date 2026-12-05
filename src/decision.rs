@@ -265,8 +265,8 @@ impl core::error::Error for ScopeError {}
 ///
 /// An enum and not a `bool`, because an answer carries *why*
 /// (`01-ARCHITECTURE.md` §2.2). It is also an **event**, not a verdict: it is
-/// what gets written to the audit store, so it must carry everything the
-/// denial report, `rachna explain` and narrowing each need.
+/// what gets written to the audit store, so it must carry everything a
+/// denial report and grant-narrowing would need.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     /// Permitted, recording the concrete value touched.

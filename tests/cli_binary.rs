@@ -30,14 +30,20 @@ fn every_verb_the_parser_accepts_appears_in_the_help() {
     let (help, _, code) = rachna(&["--help"]);
     assert_eq!(code, 0);
     for verb in [
-        "init", "start", "stop", "suspend", "resume", "status", "doctor", "config", "audit",
-        "explain",
+        "init",
+        "start",
+        "stop",
+        "suspend",
+        "resume",
+        "snapshots",
+        "status",
+        "exec",
+        "run",
     ] {
         assert!(help.contains(verb), "`{verb}` is undocumented:\n{help}");
     }
-    for flag in ["--template", "--narrow", "--ci"] {
-        assert!(help.contains(flag), "`{flag}` is undocumented:\n{help}");
-    }
+    let flag = "--template";
+    assert!(help.contains(flag), "`{flag}` is undocumented:\n{help}");
 }
 
 #[test]
@@ -64,16 +70,16 @@ fn an_unknown_command_exits_with_a_usage_code_and_a_suggestion() {
 }
 
 #[test]
-fn an_unimplemented_verb_says_so_rather_than_panicking() {
-    // A user on a half-built tool should get a sentence, not a backtrace.
-    //
-    // `status` used to be the example here and now WORKS, which is what
-    // this test caught. `audit` is the current one — it needs the query
-    // layer over the store.
-    let (_, stderr, code) = rachna(&["audit"]);
-    assert_eq!(code, 70, "stderr: {stderr}");
-    assert!(stderr.contains("not built yet"), "{stderr}");
-    assert!(!stderr.contains("panicked"), "{stderr}");
+fn the_removed_stub_verbs_are_usage_errors_not_silent_noops() {
+    // `doctor`/`config`/`audit`/`explain` were deleted rather than left as
+    // exit-70 stubs: a removed verb must say so (64, EX_USAGE, with a
+    // suggestion), never exit 0 or panic.
+    for verb in ["doctor", "config", "audit", "explain"] {
+        let (_, stderr, code) = rachna(&[verb]);
+        assert_eq!(code, 64, "{verb}: stderr: {stderr}");
+        assert!(stderr.contains("unknown command"), "{verb}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{verb}: {stderr}");
+    }
 }
 
 #[test]
@@ -123,8 +129,8 @@ fn no_invocation_panics() {
         &["init", "--template"],
         &["start", "--accept"],
         &["stop", "--force"],
+        &["doctor"],
         &["config"],
-        &["config", "nonsense"],
         &["audit", "--narrow", "--ci"],
         &["explain"],
         &["allow"],

@@ -260,7 +260,7 @@ fn suggestion_notes(at: &str) -> Vec<String> {
     if let Some(nearest) = nearest_option(at) {
         notes.push(format!("did you mean `{nearest}`?"));
     }
-    notes.push("`rachna config inspect` lists every option".to_owned());
+    notes.push("rachna.nix lists every option — edit it by hand".to_owned());
     notes
 }
 
@@ -592,7 +592,7 @@ mod tests {
         );
         assert!(!rendered.contains("did you mean"), "{rendered}");
         // But the discovery path is still offered.
-        assert!(rendered.contains("config inspect"), "{rendered}");
+        assert!(rendered.contains("rachna.nix"), "{rendered}");
     }
 
     #[test]
