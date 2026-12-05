@@ -190,8 +190,8 @@ pub mod untrusted;
 
 #[cfg(test)]
 mod json_limits {
-    /// A hostile `rachna.nix` can make `nix eval --json` emit arbitrarily
-    /// nested output, so the parser must refuse rather than overflow the
+    /// A hostile `rachna.nix` can nest arbitrarily deeply, so the parser
+    /// must refuse rather than overflow the
     /// stack. `17` §2 claims serde_json's default recursion limit does this;
     /// verified here rather than trusted, because a stack overflow in the
     /// host-side evaluator is a crash at full privilege.

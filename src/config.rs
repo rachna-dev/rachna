@@ -1,6 +1,7 @@
-//! Parsing evaluated `rachna.nix` JSON into a [`Policy`].
+//! Parsing the `rachna.nix` value (as JSON, from the native `nixparse`
+//! parser) into a [`Policy`].
 //!
-//! The shape is what `nix eval --json` actually emits for a realistic config,
+//! The shape matches what `nix eval --json` emitted for a realistic config,
 //! captured rather than assumed:
 //!
 //! ```json
@@ -206,8 +207,8 @@ pub fn parse_both(
 ) -> Result<(Policy, crate::exec::ExecSpec), ConfigErrors> {
     let value: serde_json::Value = match serde_json::from_str(json) {
         Ok(value) => value,
-        // A parse failure here is our bug or a Nix change, not a user error:
-        // `nix eval --json` emits valid JSON or fails. Reported as
+        // A parse failure here is our bug, not a user error:
+        // the parser produces valid JSON or fails. Reported as
         // `NotAnObject` rather than leaking a serde message that names byte
         // offsets in output the user never saw.
         Err(_) => return Err(ConfigErrors(vec![ConfigError::NotAnObject])),
@@ -755,7 +756,7 @@ mod tests {
     use super::*;
     use crate::decision::Category;
 
-    /// Exactly what `nix eval --json` emitted for a realistic config,
+    /// The JSON shape a realistic config produced under `nix eval --json`,
     /// captured from a real evaluation rather than hand-written.
     const REAL: &str = r#"{
       "filesystem": { "mounts": [

@@ -185,8 +185,8 @@ pub fn evaluate_both(context: &Context) -> Result<(Policy, crate::exec::ExecSpec
     // (`nixparse`), so `start` needs NO nix on the host — the previous
     // `nix eval` shell-out made a bare `rachna start` fail on a machine
     // without nix, which is exactly the out-of-the-box failure to avoid.
-    // The parsed value is the same JSON shape `nix eval --json` produced, so
-    // `config::parse_both` is unchanged.
+    // The parsed value uses the same JSON shape `nix eval --json` produced,
+    // so `config::parse_both` is unchanged.
     let text = std::fs::read_to_string(&config_file).map_err(|error| StartError::Evaluation {
         stderr: format!("cannot read {}: {error}", config_file.display()),
     })?;

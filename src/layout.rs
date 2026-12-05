@@ -302,8 +302,7 @@ pub const NIXPKGS_REV: &str = "3181085bfd08663b6b9e60bc7a8395c2aaa741bd";
 /// The flake reference for the pinned nixpkgs.
 ///
 /// A reference rather than a store path, because the store path only exists
-/// after a fetch and this is what performs it. `nix eval --raw <ref>#path`
-/// turns it into the path `closure.rs` needs for its `-I`.
+/// after a fetch. The guest image build resolves it into /opt/nixpkgs.
 #[must_use]
 pub fn nixpkgs_flake_ref() -> String {
     format!("nixpkgs/{NIXPKGS_REV}")
