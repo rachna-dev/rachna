@@ -133,7 +133,7 @@ impl ProjectPaths {
     #[must_use]
     pub fn new(rachna_root: &Path, project: &ProjectId) -> Self {
         Self {
-            root: rachna_root.join("projects").join(project.as_str()),
+            root: projects_dir(rachna_root).join(project.as_str()),
         }
     }
 
@@ -203,6 +203,18 @@ impl ProjectPaths {
     #[must_use]
     pub fn snapshot_dir(&self) -> PathBuf {
         self.root.join("snapshots")
+    }
+
+    /// The file recording which source directory this state tree belongs to.
+    ///
+    /// The running-state file stores only role+pid (it must stay readable by
+    /// `stop` under stress), and the source path is the one fact
+    /// `status --all` needs that is not derivable from the id, so it is the
+    /// one thing recorded here. Best-effort: a project started before this
+    /// existed simply has no file.
+    #[must_use]
+    pub fn source_file(&self) -> PathBuf {
+        self.root.join("source")
     }
 
     /// The runtime directory: sockets and anything else that dies with the VM.
@@ -328,6 +340,12 @@ pub fn guest_dir(rachna_root: &Path, guest_version: &str, arch: &str) -> PathBuf
 #[must_use]
 pub fn default_root(home: &Path) -> PathBuf {
     home.join(".rachna")
+}
+
+/// The directory holding every project's state tree.
+#[must_use]
+pub fn projects_dir(rachna_root: &Path) -> PathBuf {
+    rachna_root.join("projects")
 }
 
 #[cfg(test)]

@@ -106,8 +106,12 @@ pub enum Command {
     ///
     /// What is parked, and which of it can be resumed.
     Snapshots,
-    /// `rachna status`
-    Status,
+    /// `rachna status [--all]`
+    ///
+    /// Without `--all`: this directory's project. With `--all`: every
+    /// project with a live VM, since the common question is "what did I
+    /// leave running" rather than "what is running HERE".
+    Status { all: bool },
     ///
     /// `rachna exec <command>`
     ///
@@ -143,7 +147,7 @@ impl Command {
             Self::Suspend { .. } => "suspend",
             Self::Resume { .. } => "resume",
             Self::Snapshots => "snapshots",
-            Self::Status => "status",
+            Self::Status { .. } => "status",
             Self::Exec { .. } => "exec",
             Self::Run { .. } => "run",
             Self::Version => "--version",
@@ -403,7 +407,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         "suspend" => parse_named("suspend", rest),
         "resume" => parse_named("resume", rest),
         "snapshots" => expect_no_args("snapshots", rest, Command::Snapshots),
-        "status" => expect_no_args("status", rest, Command::Status),
+        "status" => parse_status(rest),
         "exec" => parse_exec(rest),
         "run" => parse_run(rest),
         other => Err(CliError::UnknownCommand {
@@ -471,6 +475,22 @@ fn parse_start(args: &[OsString]) -> Result<Command, CliError> {
 /// happens in `snapshots::SnapshotName` rather than here, so the parser
 /// stays about shape and the name's rules live with the thing that uses
 /// them.
+fn parse_status(args: &[OsString]) -> Result<Command, CliError> {
+    let mut all = false;
+    for arg in args {
+        match arg.to_string_lossy().as_ref() {
+            "--all" => all = true,
+            flag => {
+                return Err(CliError::UnexpectedFlag {
+                    command: "status",
+                    flag: flag.to_owned(),
+                })
+            }
+        }
+    }
+    Ok(Command::Status { all })
+}
+
 fn parse_named(verb: &'static str, args: &[OsString]) -> Result<Command, CliError> {
     let mut name: Option<String> = None;
     for arg in args {
@@ -596,7 +616,8 @@ ENVIRONMENT
   suspend [name]            write the guest's memory to disk and stop
   resume [name]             bring a suspended environment back
   snapshots                 what is parked, and what can be resumed
-  status                    what is running, and what it is allowed
+  status [--all]            what is running here and what it is allowed;
+                            --all lists every project with a live VM
   exec <command>            run a command in the RUNNING environment
   run <name>                run a declared entrypoints.<name> in it
 
@@ -904,7 +925,7 @@ mod tests {
             Command::Suspend { name: None },
             Command::Resume { name: None },
             Command::Snapshots,
-            Command::Status,
+            Command::Status { all: false },
             Command::Version,
             Command::Help,
         ];
@@ -937,7 +958,7 @@ mod tests {
             Command::Suspend { name: None },
             Command::Resume { name: None },
             Command::Snapshots,
-            Command::Status,
+            Command::Status { all: false },
             Command::Exec {
                 command: "true".to_owned(),
             },
@@ -998,7 +1019,21 @@ mod tests {
             Command::Start { supervise: false }
         );
         assert_eq!(command(&["rachna", "stop"]), Command::Stop);
-        assert_eq!(command(&["rachna", "status"]), Command::Status);
+        assert_eq!(
+            command(&["rachna", "status"]),
+            Command::Status { all: false }
+        );
+        assert_eq!(
+            command(&["rachna", "status", "--all"]),
+            Command::Status { all: true }
+        );
+        assert!(matches!(
+            parse(&["rachna", "status", "--bogus"]),
+            Err(CliError::UnexpectedFlag {
+                command: "status",
+                ..
+            })
+        ));
         assert_eq!(command(&["rachna", "snapshots"]), Command::Snapshots);
         assert_eq!(
             command(&["rachna", "suspend"]),

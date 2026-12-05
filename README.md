@@ -236,21 +236,47 @@ consumes `devenv.nix`/`.envrc` itself).
 ## A typical session
 
 ```sh
+# 0. once, on your Mac (no nix, no password — see Install):
+brew tap rachna-dev/rachna && brew install rachna
+# or: curl -fsSL https://raw.githubusercontent.com/rachna-dev/rachna/main/ci/install.sh | sh
+
 cd ~/Projects/todo-api
-rachna init            # writes rachna.nix — edit it: packages, ports, network
+rachna init            # writes rachna.nix — edit it: packages, ports, network, env
 rachna start           # prints the grants, waits for `a`, boots, drops you INTO the guest shell
-# ...in the guest shell now: npm run dev, etc. `exit` leaves the VM running...
-rachna exec "npm test" # ...from another tab, against the SAME running VM
-rachna status          # what is running, and what it is allowed
-rachna suspend         # park it (1.3s measured); the project costs no vCPU while parked
-rachna resume          # ...and bring it back (0.8s measured)
-rachna stop            # shut it down for good
+
+# rachna.nix for a web app with a database:
+#   environment.packages  = [ "nodejs_22" "postgresql_16" ];
+#   environment.variables = { NODE_ENV = "development"; DATABASE_URL = "postgres://localhost/todo"; };
+#   services.postgres     = { enable = true; port = 5432; };
+#   entrypoints           = { dev = "npm run dev"; test = "npm test"; };
+#   ports                 = [ { guest = 5432; host = 5432; } ];   # host 127.0.0.1:5432 -> guest :5432
+#   tools                 = [ { kind = "lsp"; name = "rust-analyzer"; } ];
+#   network.allow         = [ "cache.nixos.org:443" "registry.npmjs.org:443" ];
+
+# ...in the guest shell now: the packages are installed (by the guest's own nix),
+# the env vars are set, `npm run dev` runs, postgres is on 127.0.0.1:5432 —
+# reachable FROM YOUR MAC at 127.0.0.1:5432 through the forwarded port.
+# `exit` leaves the VM running...
+
+rachna exec "npm test"   # ...from another tab, against the SAME running VM
+rachna run dev           # same, but runs the declared entrypoints.dev in the VM
+rachna start             # a second `start` in the same dir ATTACHES another terminal to the running VM
+
+# LSP from your editor: symlink rachna as the tool's name once
+ln -s ~/.local/bin/rachna ~/.rachna/bin/rust-analyzer
+# your editor runs `rust-analyzer …` on the host; it executes INSIDE the VM
+
+rachna status            # this project: running, and what it is allowed
+rachna status --all      # EVERY project with a live VM, with its source directory
+rachna suspend           # park it (1.3s measured); costs no vCPU while parked
+rachna resume            # ...and bring it back (0.8s measured)
+rachna stop              # shut this project down for good
 ```
 
-Each directory with a `rachna.nix` is its own VM. A second `rachna start` in the
-same directory attaches another shell to the already-running VM instead of
-booting a second one. `exec`/`run` with nothing running refuse with exit 77 and
-say `rachna start first`.
+Each directory with a `rachna.nix` is its own VM, and several run at once in the
+background — the VM is held by a detached supervisor, not by your terminal.
+`rachna status --all` answers "what did I leave running" from anywhere.
+`exec`/`run` with nothing running refuse with exit 77 and say `rachna start first`.
 
 ## Commands
 
@@ -266,6 +292,7 @@ Everything `rachna --help` lists, grouped, with what works today:
 | `rachna suspend [name]` / `rachna resume [name]` | write the guest's memory to disk and stop / bring it back |
 | `rachna snapshots` | what is parked, and which can be resumed |
 | `rachna status` | running / suspended / stopped, and what each is allowed |
+| `rachna status --all` | every project with a live VM, with pid and source directory — the global "what is running" list |
 | — | there is no `build` verb: `environment.packages` install inside the guest at `start`, via the guest's own nix. Nothing is built on the host, ever |
 | `rachna exec <cmd>` | run a command in the **running** VM; stdout/stderr stream to your terminal, exit code propagates |
 | `rachna run <name>` | run a declared `entrypoints.<name>` command **in the running VM** (e.g. `entrypoints = { dev = "npm run dev"; }` → `rachna run dev`); streams output, propagates the exit code, refuses with exit 77 when nothing is running |
@@ -287,16 +314,11 @@ change widens the grants.
 Port forwarding and secret placeholders are live: `ports = [ { guest = 6379; host = 6379; } ]`
 binds **127.0.0.1** on the host and relays to the guest over vsock (no host
 network device, so it works on a stock Mac with no root; verified live:
-a guest service on 6379 answers on the host's 127.0.0.1:6379). A declared
-`secrets = [ "GITHUB_TOKEN" ]` gives the guest
-`GITHUB_TOKEN=rachna-placeholder-GITHUB_TOKEN` — the env var keeps the
-application's own name; only the placeholder value carries the rachna
-marker, and never the real value. The host-side proxy that would substitute the real value
-on the way out (`00` §3.6) is **not built yet**.
-
-Port forwarding and secret placeholders are live: `ports = [ { guest = 6379; host = 6379; } ]`
-binds **127.0.0.1** on the host and relays to the guest over vsock (no host
-network device, so it works on a stock Mac with no root); a declared
+a guest service on 9090 answers on the host's 127.0.0.1:19090). In proxy
+mode guest port 8080 is the proxy bridge's own port, so forwarding it is
+refused with a clear message. `environment.variables` are delivered to the
+guest base64-encoded on the kernel command line and exported before anything
+starts, so `exec` and the shell both see them. A declared
 `secrets = [ "GITHUB_TOKEN" ]` gives the guest
 `GITHUB_TOKEN=rachna-placeholder-GITHUB_TOKEN` — the env var keeps the
 application's own name; only the placeholder value carries the rachna

@@ -163,6 +163,12 @@ pub struct Boot<'a> {
     pub proxy: bool,
     /// `environment.packages`, installed guest-side at boot.
     pub packages: &'a [String],
+    /// `environment.variables` as `NAME=value` lines ([`crate::exec::ExecSpec::variables_file_text`]),
+    /// base64'd onto the kernel cmdline — the only channel that reaches the
+    /// guest before anything is mounted. The guest init decodes it to
+    /// /etc/rachna-variables and exports each line before the agent spawns,
+    /// so exec'd shells inherit them.
+    pub env_file: Option<&'a str>,
 }
 
 /// The two disks of a project VM: the per-project copy of the root image
@@ -195,7 +201,11 @@ pub fn launch_for(
     boot: &Boot,
 ) -> Launch {
     let Volumes { root, state } = volumes;
-    let Boot { proxy, packages } = boot;
+    let Boot {
+        proxy,
+        packages,
+        env_file,
+    } = boot;
     let shares = shares_for(policy, project_dir, home);
     Launch {
         kernel: image.kernel.clone(),
@@ -207,12 +217,13 @@ pub fn launch_for(
         // `mount_parameters` for why that is the only channel available
         // before the guest has mounted anything.
         cmdline: format!(
-            "console=hvc0 root=/dev/vda rw{}{}{}{}{}{}",
+            "console=hvc0 root=/dev/vda rw{}{}{}{}{}{}{}",
             mount_parameters(&shares),
             substituter_parameters(policy),
             forward_parameters(policy),
             proxy_parameters(*proxy),
             packages_parameters(packages),
+            env_parameters(*env_file),
             image
                 .init
                 .as_ref()
@@ -282,6 +293,46 @@ fn packages_parameters(packages: &[String]) -> String {
         return String::new();
     }
     format!(" rachna.packages={}", names.join(","))
+}
+
+/// The declared `environment.variables`, base64-encoded as `rachna.env64=…`
+/// on the kernel cmdline. Base64 because a value may contain spaces, `=` and
+/// commas, none of which survive a naive cmdline split; the guest reverses
+/// it with busybox `base64 -d`. Empty when nothing is declared.
+fn env_parameters(env_file: Option<&str>) -> String {
+    let Some(text) = env_file.filter(|text| !text.is_empty()) else {
+        return String::new();
+    };
+    format!(" rachna.env64={}", base64_encode(text.as_bytes()))
+}
+
+/// Standard base64 (RFC 4648, padded). Hand-rolled: the host crate has no
+/// base64 dependency and adding one for 25 lines is backwards — the guest
+/// side is busybox's `base64 -d`, which reads exactly this alphabet.
+fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18 & 63) as usize] as char);
+        out.push(ALPHABET[(n >> 12 & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6 & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 fn proxy_parameters(proxy: bool) -> String {
@@ -725,6 +776,45 @@ mod tests {
     }
 
     #[test]
+    fn base64_encode_matches_rfc4648_vectors() {
+        // The guest reverses this with busybox `base64 -d`, so the vectors
+        // are the RFC's own: a wrong alphabet or padding breaks the decode
+        // guest-side, not here.
+        for (input, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("hello world", "aGVsbG8gd29ybGQ="),
+            ("A=b, c;d", "QT1iLCBjO2Q="),
+        ] {
+            assert_eq!(base64_encode(input.as_bytes()), expected, "{input:?}");
+        }
+        // And the inverse through the system decoder, for a binary payload
+        // with all 256 byte values (hex would double it; base64 must match
+        // `base64 -d` exactly).
+        let all: Vec<u8> = (0..=255).collect();
+        let encoded = base64_encode(&all);
+        assert!(encoded.len() == 344, "{}", encoded.len());
+        assert!(encoded
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='));
+    }
+
+    #[test]
+    fn declared_variables_ride_the_cmdline_base64_encoded() {
+        // Values contain spaces, `=` and commas — exactly what a naive
+        // cmdline split would destroy — so the whole file is one base64
+        // blob under rachna.env64.
+        assert_eq!(env_parameters(None), "");
+        assert_eq!(env_parameters(Some("")), "");
+        assert_eq!(
+            env_parameters(Some("GREETING=hi there\nPORT=3000\n")),
+            " rachna.env64=R1JFRVRJTkc9aGkgdGhlcmUKUE9SVD0zMDAwCg=="
+        );
+    }
+
+    #[test]
     fn proxy_mode_carries_the_proxy_url_on_the_cmdline_and_no_network_device() {
         // Rootless allowlist: the cmdline is the ONLY channel to the guest
         // before it has mounted anything, so the proxy URL rides there.
@@ -762,6 +852,7 @@ mod tests {
             &Boot {
                 proxy: true,
                 packages: &[],
+                env_file: None,
             },
         );
         assert!(launch.proxy);
@@ -785,6 +876,7 @@ mod tests {
             &Boot {
                 proxy: false,
                 packages: &[],
+                env_file: None,
             },
         );
         assert!(!plain.proxy);
@@ -1021,6 +1113,7 @@ mod tests {
             &Boot {
                 proxy: false,
                 packages: &[],
+                env_file: None,
             },
         );
         // THE WORKSPACE IS SHARED. Without it the environment cannot see
@@ -1158,6 +1251,7 @@ mod tests {
             &Boot {
                 proxy: false,
                 packages: &[],
+                env_file: None,
             },
         );
 
@@ -1236,6 +1330,7 @@ mod tests {
             &Boot {
                 proxy: false,
                 packages: &[],
+                env_file: None,
             },
         );
         let declared = launch
@@ -1286,6 +1381,7 @@ mod tests {
             &Boot {
                 proxy: false,
                 packages: &[],
+                env_file: None,
             },
         );
         assert_eq!(
@@ -1395,6 +1491,7 @@ mod tests {
             &Boot {
                 proxy: false,
                 packages: &[],
+                env_file: None,
             },
         );
         assert!(

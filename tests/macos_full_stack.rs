@@ -248,6 +248,7 @@ fn the_guest_can_read_a_file_the_host_just_wrote() {
         &rachna::boot::Boot {
             proxy: false,
             packages: &[],
+            env_file: None,
         },
     );
     // The console must land where this test reads it, and `launch_for`

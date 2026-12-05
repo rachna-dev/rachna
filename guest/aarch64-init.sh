@@ -382,21 +382,6 @@ fi
 # `rachna.nix` can hold any command a shell accepts.
 # `environment.variables` FIRST, so the entrypoint can use them.
 #
-# Exported one at a time rather than sourced as a script: a value
-# containing a `;` or a backtick would otherwise be EXECUTED, which turns
-# a config field into arbitrary code running as the guest's init. The
-# split is on the first `=` only, so a value may contain them.
-if [ -f /etc/rachna-variables ]; then
-  while IFS= read -r pair; do
-    [ -n "$pair" ] || continue
-    name=${pair%%=*}
-    value=${pair#*=}
-    [ -n "$name" ] || continue
-    export "$name=$value"
-    echo "RACHNA-ENV: $name"
-  done < /etc/rachna-variables
-fi
-
 # THE GUEST AGENT: vsock listeners for `rachna exec` (port 42424, framed
 # protocol) and the interactive shell `rachna start` attaches to (port
 # 42425, a pty per connection). The guest LISTENS on fixed host-chosen
@@ -440,6 +425,30 @@ fi
 [ -f /etc/ssl/certs/ca-certificates.crt ] && \
   export NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
          SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+
+# THE PROJECT'S ENVIRONMENT VARIABLES, base64'd onto the kernel cmdline by
+# the host (rachna.env64=…) — the only channel that reaches the guest before
+# anything is mounted. Decoded to /etc/rachna-variables and exported HERE,
+# before the agent spawns, so every shell and exec'd command inherits them.
+# Exported one at a time rather than sourced as a script: a value containing
+# a `;` or a backtick would otherwise be EXECUTED, which turns a config field
+# into arbitrary code running as the guest's init. The split is on the
+# first `=` only, so a value may contain them.
+env64=$(sed -n 's/.*rachna\.env64=\([^ ]*\).*/\1/p' /proc/cmdline)
+if [ -n "$env64" ]; then
+  if printf '%s' "$env64" | base64 -d > /etc/rachna-variables 2>/dev/null; then
+    while IFS= read -r pair; do
+      [ -n "$pair" ] || continue
+      name=${pair%%=*}
+      value=${pair#*=}
+      [ -n "$name" ] || continue
+      export "$name=$value"
+      echo "RACHNA-ENV: $name"
+    done < /etc/rachna-variables
+  else
+    echo "RACHNA-ENV-FAILED: could not decode rachna.env64"
+  fi
+fi
 
   @GUEST_AGENT@ all >/data/guest-agent.log 2>&1 &
   echo "RACHNA-AGENT-PID: $!"

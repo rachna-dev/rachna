@@ -57,7 +57,7 @@ fn run(command: Command) -> ExitCode {
         Command::Suspend { name } => commands::suspend(name.as_deref()),
         Command::Resume { name } => commands::resume(name.as_deref()),
         Command::Snapshots => commands::snapshots(),
-        Command::Status => commands::status(),
+        Command::Status { all } => commands::status(all),
         Command::Exec { command } => commands::exec(&command),
         Command::Run { name } => commands::run(&name),
     }
@@ -665,6 +665,21 @@ mod commands {
         // "stale" records deletes its own. Measured: `rachna stop` then
         // reported "0 process(es)" against a demonstrably running guest,
         // because there was no record left to read.
+        // Recorded so `status --all` can name the project behind a state
+        // directory — the state file itself stores only role+pid by design.
+        // Best-effort: a failure here must not block a start.
+        let canonical = context
+            .project_dir
+            .canonicalize()
+            .unwrap_or_else(|_| context.project_dir.clone());
+        let source_file = context.paths().source_file();
+        if let Some(parent) = source_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(error) = std::fs::write(&source_file, format!("{}\n", canonical.display())) {
+            eprintln!("rachna: note — cannot record the project path for `status --all`: {error}");
+        }
+
         if !supervise {
             run::clear_stale_record(&context);
         }
@@ -954,6 +969,7 @@ mod commands {
             }
         };
 
+        let env_file_text = exec.variables_file_text();
         let mut plan = launch_for(
             policy,
             &image,
@@ -964,6 +980,7 @@ mod commands {
             &rachna::boot::Boot {
                 proxy,
                 packages: &exec.packages,
+                env_file: Some(&env_file_text),
             },
         );
         // THE EXCLUSION CHECK, before anything is mounted.
@@ -2146,7 +2163,45 @@ mod commands {
     }
 
     /// `rachna status`.
-    pub(crate) fn status() -> ExitCode {
+    /// `status --all`: every project with a live VM, across the whole
+    /// rachna root — the answer to "what did I leave running".
+    fn status_all(context: &run::Context) -> ExitCode {
+        let list = match run::all_running(&context.rachna_root) {
+            Ok(list) => list,
+            Err(error) => {
+                eprintln!("rachna: cannot list projects: {error}");
+                return ExitCode::from(FAILED);
+            }
+        };
+        if list.is_empty() {
+            println!("nothing is running in any project");
+            return ExitCode::from(OK);
+        }
+        println!("{} running:", list.len());
+        for project in &list {
+            let pids: Vec<String> = project
+                .running
+                .processes
+                .iter()
+                .map(|process| format!("{} pid {}", process.role.as_str(), process.pid))
+                .collect();
+            let source = project
+                .source
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "source unknown (started before rachna recorded it)".to_owned());
+            println!(
+                "  {}  [{}]  {}",
+                project.id.as_str(),
+                pids.join(", "),
+                source
+            );
+        }
+        println!("stop one with: cd <its directory> && rachna stop");
+        ExitCode::from(OK)
+    }
+
+    pub(crate) fn status(all: bool) -> ExitCode {
         let context = match context() {
             Ok(context) => context,
             Err(why) => {
@@ -2154,6 +2209,10 @@ mod commands {
                 return ExitCode::from(FAILED);
             }
         };
+
+        if all {
+            return status_all(&context);
+        }
 
         let running = match run::already_running(&context) {
             Ok(running) => running,
@@ -2306,7 +2365,9 @@ mod commands {
         match error {
             // The config says something this host cannot do, or says
             // something wrong. Both are refusals rather than crashes.
-            StartError::Unenforceable(_) | StartError::Config { .. } => ExitCode::from(REFUSED),
+            StartError::Unenforceable(_)
+            | StartError::Config { .. }
+            | StartError::PortReserved { .. } => ExitCode::from(REFUSED),
             StartError::NoConfig { .. }
             | StartError::Evaluation { .. }
             | StartError::Store { .. }

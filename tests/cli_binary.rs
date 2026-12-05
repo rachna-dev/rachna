@@ -83,6 +83,28 @@ fn the_removed_stub_verbs_are_usage_errors_not_silent_noops() {
 }
 
 #[test]
+fn status_all_on_an_empty_home_lists_nothing_and_exits_zero() {
+    // HERMETIC, via HOME, like the status test below.
+    let home = std::env::temp_dir().join(format!("rachna-allbin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("scratch home");
+    let binary = env!("CARGO_BIN_EXE_rachna");
+    let output = Command::new(binary)
+        .args(["status", "--all"])
+        .env("HOME", &home)
+        .output()
+        .expect("the binary runs");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stdout.contains("nothing is running in any project"),
+        "stdout: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn status_reports_rather_than_refusing() {
     // HERMETIC, via HOME. This test read the developer's real `~/.rachna`
     // and failed on a state file left by an earlier buggy build: a dead pid

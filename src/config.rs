@@ -92,6 +92,15 @@ pub enum ConfigError {
     /// twice either meant two versions and mistyped one, or is reading a
     /// merged config they do not realise is merged.
     Duplicate { at: String, found: String },
+    /// A value does not fit the channel that carries it to the guest.
+    ///
+    /// `environment.variables` ride the kernel command line (base64'd), so
+    /// there is a hard ceiling; the message says what would fit.
+    TooLarge {
+        at: String,
+        bytes: usize,
+        max: usize,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -116,6 +125,11 @@ impl fmt::Display for ConfigError {
                 "{at}: {found:?} is not a host:port — try \"example.com:443\""
             ),
             Self::InvalidPath { at, found, reason } => write!(f, "{at}: {found:?} — {reason}"),
+            Self::TooLarge { at, bytes, max } => write!(
+                f,
+                "{at}: {bytes} bytes does not fit the kernel-command-line channel \
+                 (max {max}); declare fewer or shorter variables"
+            ),
         }
     }
 }

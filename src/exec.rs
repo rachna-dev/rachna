@@ -107,11 +107,18 @@ impl ExecSpec {
     /// legal in `execve` and dangerous here, so it is rejected too.
     #[must_use]
     pub fn variables_file_text(&self) -> String {
-        self.variables
-            .iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<_>>()
-            .join("\n")
+        // EVERY line is newline-TERMINATED, including the last: the guest's
+        // `while IFS= read -r pair` loop skips an unterminated final line,
+        // which meant a config with ONE variable exported nothing (measured:
+        // /etc/rachna-variables held the value, the export loop never ran).
+        let mut out = String::new();
+        for (name, value) in &self.variables {
+            out.push_str(name);
+            out.push('=');
+            out.push_str(value);
+            out.push('\n');
+        }
+        out
     }
 
     /// The declared variable NAMES, for display where values must not go.
@@ -271,8 +278,28 @@ fn variables(
         }
     }
     variables.sort();
+    // The variables travel to the guest base64-encoded on the kernel
+    // command line (boot.rs's `env_parameters`), which has a hard ceiling;
+    // reject at parse time, where the message can name the option, rather
+    // than dropping the overflow silently at boot.
+    let bytes = variables
+        .iter()
+        .map(|(name, value)| name.len() + 1 + value.len() + 1)
+        .sum::<usize>();
+    if bytes > MAX_VARIABLES_FILE_BYTES {
+        errors.push(ConfigError::TooLarge {
+            at: "environment.variables".to_owned(),
+            bytes,
+            max: MAX_VARIABLES_FILE_BYTES,
+        });
+    }
     variables
 }
+
+/// The ceiling on the serialized `environment.variables`, which rides the
+/// kernel command line base64-encoded (boot.rs) — 4096 bytes raw is ~5.5 KB
+/// encoded, comfortably inside what VZ passes to the guest kernel.
+pub const MAX_VARIABLES_FILE_BYTES: usize = 4096;
 
 /// `services.postgres = { enable = true; port = 5432; };`
 fn services(
@@ -687,8 +714,8 @@ mod tests {
         ));
         assert_eq!(
             exec.variables_file_text(),
-            "A=x=y\nGREETING=hello world",
-            "sorted by name, one NAME=value per line"
+            "A=x=y\nGREETING=hello world\n",
+            "sorted by name, one newline-terminated NAME=value per line"
         );
         // Names only for display: values never leave rachna.nix's side.
         assert_eq!(exec.variable_names(), ["A", "GREETING"]);

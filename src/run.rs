@@ -143,6 +143,9 @@ pub enum StartError {
     Supervise(supervise::StartError),
     /// No guest image to boot.
     Boot(crate::boot::BootError),
+    /// A declared port forward targets the guest loopback port the proxy
+    /// bridge owns in proxy mode.
+    PortReserved { port: u16 },
 }
 
 impl fmt::Display for StartError {
@@ -164,6 +167,11 @@ impl fmt::Display for StartError {
             Self::Store { why } => write!(f, "cannot open the audit store: {why}"),
             Self::Supervise(error) => write!(f, "{error}"),
             Self::Boot(error) => write!(f, "{error}"),
+            Self::PortReserved { port } => write!(
+                f,
+                "guest port {port} is the proxy bridge's own port in proxy mode — \
+                 pick another guest port for the forward"
+            ),
         }
     }
 }
@@ -264,6 +272,15 @@ pub fn check(
     if !proxy_mode {
         tap::check(policy.tier, forwarded_ports, tap_capability)
             .map_err(StartError::Unenforceable)?;
+    } else if policy.grants.iter().any(|grant| {
+        matches!(grant, crate::grant::Grant::Port { guest, .. } if *guest == crate::proxy::GUEST_PROXY_PORT)
+    }) {
+        // In proxy mode the guest's 127.0.0.1:8080 IS the proxy bridge, so a
+        // forward aimed there relays INTO the proxy, not the service —
+        // measured: the host got the proxy's own "CONNECT only" error page.
+        return Err(StartError::PortReserved {
+            port: crate::proxy::GUEST_PROXY_PORT,
+        });
     }
 
     // Step 4: the grant set.
@@ -705,6 +722,68 @@ pub fn already_running(context: &Context) -> Result<Running, supervise::StateErr
     })
 }
 
+/// One project with at least one live process — a row of `status --all`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningProject {
+    /// The project id (the state directory's name).
+    pub id: ProjectId,
+    /// The source directory, when the project recorded it. Projects started
+    /// before `source_file` existed have none.
+    pub source: Option<PathBuf>,
+    /// The live processes only; stale pids are filtered out exactly as in
+    /// [`already_running`].
+    pub running: Running,
+}
+
+/// Every project with a live supervisor under this rachna root — the global
+/// answer to "what is running", since `status` alone is per-directory.
+///
+/// State files that are missing, corrupt, or name only dead pids are
+/// skipped: a global list must not fail because one project crashed, and a
+/// dead pid is not running by the same signal-0 check `stop` uses.
+pub fn all_running(rachna_root: &std::path::Path) -> std::io::Result<Vec<RunningProject>> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(crate::layout::projects_dir(rachna_root)) else {
+        // No projects directory at all means nothing has ever started.
+        return Ok(out);
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(id) = ProjectId::new(name) else {
+            continue;
+        };
+        let paths = ProjectPaths::new(rachna_root, &id);
+        let Ok(text) = std::fs::read_to_string(supervise::state_file(&paths)) else {
+            continue;
+        };
+        let Ok(recorded) = Running::from_text(&text) else {
+            continue;
+        };
+        let live: Vec<_> = recorded
+            .processes
+            .into_iter()
+            .filter(|process| supervise::is_running(process.pid))
+            .collect();
+        if live.is_empty() {
+            continue;
+        }
+        let source = std::fs::read_to_string(paths.source_file())
+            .ok()
+            .map(|text| PathBuf::from(text.trim()));
+        out.push(RunningProject {
+            id,
+            source,
+            running: Running {
+                processes: live,
+                transient: recorded.transient,
+            },
+        });
+    }
+    out.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    Ok(out)
+}
+
 /// Launches the guest and records what is running.
 ///
 /// # Errors
@@ -870,6 +949,10 @@ mod tests {
         }
     }
 
+    fn port(guest: u16, host: u16) -> Grant {
+        Grant::Port { guest, host }
+    }
+
     // ---- the order the security argument rests on ------------------------
 
     #[test]
@@ -911,6 +994,49 @@ mod tests {
                 "the gate ran before the enforceability check: {text}"
             );
         }
+    }
+
+    #[test]
+    fn proxy_mode_refuses_a_forward_onto_the_proxy_bridge_port() {
+        // In proxy mode the guest's 127.0.0.1:8080 is the proxy bridge, so a
+        // forward aimed there would relay into the proxy — measured live:
+        // the host got the bridge's "CONNECT only" page. macOS-only branch,
+        // same cfg as the proxy_mode computation itself.
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let no_tap = tap::Capability::Unknown {
+            why: "no /dev/bpf access".to_owned(),
+        };
+        let result = check(
+            &policy(
+                Tier::Allowlist,
+                vec![network("cache.nixos.org"), port(8080, 18080)],
+            ),
+            &no_tap,
+            Approval::Unseen,
+            History::Fresh,
+            None,
+            false,
+        );
+        assert!(
+            matches!(result, Err(StartError::PortReserved { port: 8080 })),
+            "{result:?}"
+        );
+        // And a different guest port passes the check (the gate itself may
+        // still ask for input — that is not this test's concern).
+        let ok = check(
+            &policy(
+                Tier::Allowlist,
+                vec![network("cache.nixos.org"), port(9090, 19090)],
+            ),
+            &no_tap,
+            Approval::Unseen,
+            History::Fresh,
+            None,
+            false,
+        );
+        assert!(ok.is_ok(), "{ok:?}");
     }
 
     #[test]
@@ -1843,5 +1969,56 @@ mod tests {
         assert!(matches!(error, StartError::NoConfig { .. }), "{error:?}");
         assert!(error.to_string().contains("rachna init"), "{error}");
         let _ = std::fs::remove_dir_all(context.rachna_root.parent().expect("parent"));
+    }
+
+    #[test]
+    fn all_running_lists_live_projects_and_skips_dead_and_corrupt() {
+        let root = std::env::temp_dir().join(format!("rachna-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+
+        // No projects directory at all: empty, not an error.
+        assert!(all_running(&root).expect("ok").is_empty());
+
+        let live = std::process::id();
+        let write_project = |name: &str, state: &str, source: Option<&str>| {
+            let paths = ProjectPaths::new(&root, &ProjectId::new(name).expect("id"));
+            std::fs::create_dir_all(paths.runtime_dir()).expect("run dir");
+            std::fs::write(supervise::state_file(&paths), state).expect("state");
+            if let Some(source) = source {
+                std::fs::write(paths.source_file(), format!("{source}\n")).expect("source");
+            }
+        };
+        // Live pid (this test process) with a source: listed.
+        write_project(
+            "alpha-aaaa",
+            &format!("rachna-supervisor {live}\n"),
+            Some("/tmp/alpha"),
+        );
+        // Dead pid: not running, so not listed.
+        write_project(
+            "dead-bbbb",
+            "rachna-supervisor 4294967295\n",
+            Some("/tmp/dead"),
+        );
+        // Corrupt state file: skipped, and must not fail the whole list.
+        write_project("corrupt-cccc", "garbage line\n", None);
+        // Valid id, no state file at all: skipped.
+        let paths = ProjectPaths::new(&root, &ProjectId::new("nostate-dddd").expect("id"));
+        std::fs::create_dir_all(paths.root()).expect("root");
+        // A directory whose name is not a valid id: skipped.
+        std::fs::create_dir_all(root.join("projects").join("..")).ok();
+
+        let list = all_running(&root).expect("ok");
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].id.as_str(), "alpha-aaaa");
+        assert_eq!(
+            list[0].source.as_deref(),
+            Some(std::path::Path::new("/tmp/alpha"))
+        );
+        assert_eq!(list[0].running.processes.len(), 1);
+        assert_eq!(list[0].running.processes[0].pid, live);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -119,7 +119,8 @@ fn at_of(error: &ConfigError) -> &str {
         | ConfigError::Missing { at }
         | ConfigError::Duplicate { at, .. }
         | ConfigError::MalformedEndpoint { at, .. }
-        | ConfigError::InvalidPath { at, .. } => at,
+        | ConfigError::InvalidPath { at, .. }
+        | ConfigError::TooLarge { at, .. } => at,
     }
 }
 
@@ -199,6 +200,16 @@ fn describe(error: &ConfigError) -> (String, String, Vec<String>) {
                 "{}: write it plainly — absolute, or `~/…` for the home directory",
                 quoted(at)
             )],
+        ),
+
+        ConfigError::TooLarge { at, bytes, max } => (
+            format!("`{at}` is too large for the guest channel"),
+            format!("{bytes} bytes, max {max}"),
+            vec![
+                "the variables ride the kernel command line base64-encoded; \
+                 split them across two projects or shorten the values"
+                    .to_owned(),
+            ],
         ),
     }
 }
