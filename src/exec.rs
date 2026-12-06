@@ -644,6 +644,29 @@ mod tests {
     // ---- variables ------------------------------------------------------
 
     #[test]
+    fn the_variables_size_ceiling_is_exact_at_the_boundary() {
+        // The byte count is name + `=` + value + newline per pair, and the
+        // ceiling is `>`: at exactly MAX the config parses, at MAX+1 it is
+        // TooLarge. Both sides pinned, so `>`->`>=`/`==` and any change to
+        // the arithmetic are caught.
+        let json = |value_len: usize| {
+            let value = "v".repeat(value_len);
+            with(&format!(
+                r#""environment": {{ "variables": {{ "A": "{value}" }} }}"#
+            ))
+        };
+        // name(1) + =(1) + value + newline(1) = value + 3 bytes total.
+        let at_max = json(MAX_VARIABLES_FILE_BYTES - 3);
+        let _ = spec(&at_max); // exactly MAX bytes must parse
+        let over = json(MAX_VARIABLES_FILE_BYTES - 2);
+        let errs = errors(&over);
+        assert!(
+            errs.iter().any(|e| e.contains("does not fit")),
+            "MAX+1 bytes must be refused as too large: {errs:?}"
+        );
+    }
+
+    #[test]
     fn variables_are_sorted_so_writing_order_does_not_fork_the_cache() {
         let one = spec(&with(
             r#""environment": { "variables": { "B": "2", "A": "1" } }"#,

@@ -221,4 +221,10 @@ exclude_re = [
   # already returns false, so the `with false` mutant is equivalent on
   # Linux — same class as the `with true` entry above.
   "replace binary_has_entitlement -> bool with false",
+  # `base64_encode` ORs three shifted bytes (`b0<<16 | b1<<8 | b2`); the
+  # shifts occupy disjoint bit ranges, so `|` and `^` are PROVABLY
+  # equivalent here — verified by enumerating all 256 byte values through
+  # both operators and diffing. The all-bytes vector test pins the exact
+  # output, so any OTHER change to the arithmetic is still killed.
+  "replace | with ^ in base64_encode",
 ]
