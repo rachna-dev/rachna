@@ -280,25 +280,22 @@ pub struct Guest {
     _proxy_delegate: Option<Retained<ProxyListenerDelegate>>,
 }
 
-/// The vsock port the guest's agent listens on.
-///
-/// Host-chosen, per `01` §2.5: the guest never picks the address it is
-/// reached at, the host connects to this port.
-pub const AGENT_VSOCK_PORT: u32 = 42424;
-/// The vsock port the guest's interactive shell listens on (`rachna start`
-/// attaches here). Separate from the agent port so exec and shell never
-/// share a stream.
-pub const SHELL_VSOCK_PORT: u32 = 42425;
+// The agent/shell vsock ports live in `crate::agent` now — one owner, shared
+// with the Linux CH/UDS backend (`crate::vsock`). Re-exported so existing
+// `macos_vm::AGENT_VSOCK_PORT` paths keep working.
+pub use crate::agent::{AGENT_VSOCK_PORT, SHELL_VSOCK_PORT};
 
 /// The delegate behind the proxy-mode vsock listener.
 ///
 /// In proxy mode the guest has no network device; this listener on
 /// [`crate::proxy::PROXY_VSOCK_PORT`] is its only route to the host, and
-/// every accepted connection is handed to [`crate::proxy::serve`], which
-/// enforces the allowlist per CONNECT. The policy travels in the ivar
-/// because the delegate is created before the listener is attached.
+/// every accepted connection is relayed to the iron-proxy gateway
+/// ([`crate::ironproxy::Gateway`]), which enforces the rendered allowlist per
+/// CONNECT. The relay is dumb on purpose — the guest is assumed compromised,
+/// so the host-side gateway enforces everything. The gateway travels in the
+/// ivar because the delegate is created before the listener is attached.
 struct ProxyListenerDelegateIvars {
-    policy: Arc<crate::decide::Policy>,
+    gateway: Arc<crate::ironproxy::Gateway>,
 }
 
 define_class!(
@@ -339,13 +336,15 @@ define_class!(
             }
             // SAFETY: `dup` succeeded, so the fd is owned by this thread.
             let stream = unsafe { std::fs::File::from_raw_fd(dup) };
-            let policy = self.ivars().policy.clone();
+            let gateway = self.ivars().gateway.clone();
             let _ = std::thread::Builder::new()
                 .name("rachna-proxy".to_owned())
                 .spawn(move || {
-                    // Every connection is a policy decision: serve() reads the
-                    // CONNECT line and answers 200 or 403 from the allowlist.
-                    let _ = crate::proxy::serve(stream, &policy);
+                    // Dumb relay to iron-proxy, which owns the decision: read
+                    // the CONNECT line, answer 200/403 from the allowlist.
+                    if let Ok(upstream) = std::net::TcpStream::connect(gateway.addr()) {
+                        crate::proxy::relay(stream, upstream);
+                    }
                 });
             true.into()
         }
@@ -376,8 +375,8 @@ unsafe impl VZVirtioSocketListenerDelegate for ProxyListenerDelegate {
 }
 
 impl ProxyListenerDelegate {
-    fn new(policy: Arc<crate::decide::Policy>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(ProxyListenerDelegateIvars { policy });
+    fn new(gateway: Arc<crate::ironproxy::Gateway>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(ProxyListenerDelegateIvars { gateway });
         // SAFETY: the signature of NSObject's `init` is correct.
         unsafe { msg_send![super(this), init] }
     }
@@ -954,7 +953,12 @@ impl Guest {
     ///
     /// [`VmError::Invalid`] when the VM has no virtio socket device.
     pub fn attach_proxy_listener(&mut self, policy: &crate::decide::Policy) -> Result<(), VmError> {
-        let policy = Arc::new(policy.clone());
+        // iron-proxy is the enforcement data path in proxy mode; the policy is
+        // RENDERED into its config, so rachna.nix stays the single authority.
+        // A missing binary is a missing capability: refuse to start rather
+        // than silently downgrade to a weaker path (`01` §3b).
+        let gateway = crate::ironproxy::spawn_gateway(policy)
+            .map_err(|e| VmError::Invalid(format!("{e}; refusing to start without it")))?;
         // `on_queue` requires its return to be Send, and `Retained` is not —
         // so, as in `try_connect_port`, only raw pointers cross the queue and
         // the objects are rebuilt here, on the thread that stores them. Each
@@ -975,7 +979,7 @@ impl Guest {
             };
             // SAFETY: plain `new` on a fresh listener object.
             let listener = unsafe { VZVirtioSocketListener::new() };
-            let delegate = ProxyListenerDelegate::new(policy);
+            let delegate = ProxyListenerDelegate::new(gateway);
             // SAFETY: setDelegate is a WEAK reference, so the delegate
             // must outlive the listener — both are stored on the Guest
             // below, delegate included.
@@ -1578,8 +1582,10 @@ mod tests {
             shares: Vec::new(),
             console_log: std::path::PathBuf::from("/tmp/rachna-test-console.log"),
             api_socket: std::path::PathBuf::from("/tmp/rachna-test-api.sock"),
+            snapshot_dir: None,
             network: None,
             proxy: false,
+            vsock_uds: None,
         };
         match Guest::new(&launch) {
             Err(VmError::Missing(path)) => {

@@ -1,0 +1,85 @@
+---
+import Base from "../layouts/Base.astro";
+const base = import.meta.env.BASE_URL;
+---
+
+<Base title="rachna — examples" description="Three runnable example projects that ship with rachna.">
+  <section class="wrap docs">
+    <h2><span class="kicker">Examples</span>Copy one, <code>cd</code> in, <code>rachna start</code></h2>
+    <p class="sub">
+      Each example is a directory with its own <code>rachna.nix</code>. Or write one
+      straight into a new project: <code>rachna init --template &lt;name&gt;</code>.
+    </p>
+
+    <table>
+      <tr><th>Example</th><th>What it shows</th><th>Try</th></tr>
+      <tr>
+        <td><strong>minimal</strong></td>
+        <td>A bare <code>rachna.nix</code> plus two packages (ripgrep, jq), <code>tier = "none"</code> — works on a stock machine, no root.</td>
+        <td><code>rachna init --template minimal && rachna start</code></td>
+      </tr>
+      <tr>
+        <td><strong>node-postgres</strong></td>
+        <td>A Node HTTP server and Postgres, both running <em>inside</em> the VM, both forwarded to <code>127.0.0.1</code> on the host (ports 3000 and 5432). Postgres data survives <code>stop</code>/<code>start</code>.</td>
+        <td><code>rachna init --template node-postgres && rachna start</code>, then <code>curl http://127.0.0.1:3000/</code></td>
+      </tr>
+      <tr>
+        <td><strong>devenv</strong></td>
+        <td><code>devenv</code>, <code>direnv</code> and <code>nix</code> as ordinary packages — rachna doesn't know they exist; the guest consumes <code>devenv.nix</code> / <code>.envrc</code> itself.</td>
+        <td><code>rachna init --template devenv && rachna start</code>, then <code>rachna exec "devenv --version"</code></td>
+      </tr>
+    </table>
+
+    <h3>minimal — <code>rachna.nix</code></h3>
+    <pre><code>{`# The smallest useful environment: two tools, no network.
+{
+  # Any nixpkgs name. Installed INSIDE the guest at the first \`start\` that
+  # declares them (the guest's own nix, through the enforcing proxy);
+  # later starts of the same project are instant.
+  environment.packages = [
+    "ripgrep"
+    "jq"
+  ];
+
+  # Deny-by-default: \`none\` means the VM has no network device at all.
+  tier = "none";
+  profile = "development";
+}`}</code></pre>
+
+    <h3>node-postgres — the interesting parts</h3>
+    <pre><code>{`{
+  environment.packages = [ "nodejs-slim_24" "postgresql_16" ];
+
+  entrypoints = { dev = "sh /workspace/start.sh"; };   # rachna run dev
+
+  # host 127.0.0.1:3000 -> guest 127.0.0.1:3000  (the Node server)
+  # host 127.0.0.1:5432 -> guest 127.0.0.1:5432 (Postgres)
+  ports = [ { guest = 3000; host = 3000; } { guest = 5432; host = 5432; } ];
+
+  tier = "none";
+  profile = "development";
+}`}</code></pre>
+
+    <h3>A full web-app <code>rachna.nix</code></h3>
+    <pre><code>{`{
+  environment.packages  = [ "nodejs_22" "postgresql_16" ];
+  environment.variables = { NODE_ENV = "development"; DATABASE_URL = "postgres://localhost/todo"; };
+
+  services.postgres = { enable = true; port = 5432; };
+  entrypoints       = { dev = "npm run dev"; test = "npm test"; };
+
+  ports         = [ { guest = 5432; host = 5432; } ];   # your Mac reaches 127.0.0.1:5432
+  network.allow = [ "cache.nixos.org:443" "registry.npmjs.org:443" ];
+  tools         = [ { kind = "lsp"; name = "rust-analyzer"; } ];
+
+  tier = "allowlist";      # enforced rootlessly via the CONNECT proxy
+  profile = "development";
+}`}</code></pre>
+
+    <p class="sub">
+      The full examples live in
+      <a href="https://github.com/rachna-dev/rachna/tree/main/examples">the repo's <code>examples/</code> directory</a>,
+      each with a README of measured notes.
+    </p>
+  </section>
+</Base>

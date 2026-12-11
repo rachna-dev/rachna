@@ -51,7 +51,7 @@ fn run(command: Command) -> ExitCode {
             print!("{}", rachna::cli::help());
             ExitCode::from(OK)
         }
-        Command::Init { .. } => commands::init(),
+        Command::Init { template } => commands::init(template.as_deref()),
         Command::Start { supervise } => commands::start(supervise),
         Command::Stop => commands::stop(),
         Command::Suspend { name } => commands::suspend(name.as_deref()),
@@ -60,6 +60,8 @@ fn run(command: Command) -> ExitCode {
         Command::Status { all } => commands::status(all),
         Command::Exec { command } => commands::exec(&command),
         Command::Run { name } => commands::run(&name),
+        Command::Completions { shell } => commands::completions(&shell),
+        Command::Logs { follow } => commands::logs(follow),
     }
 }
 
@@ -127,14 +129,6 @@ mod commands {
 
     /// Everything worked.
     const OK: u8 = 0;
-    /// Something this build cannot do yet.
-    /// Not built yet.
-    ///
-    /// `cfg`-gated because on macOS NOTHING in this module returns it any
-    /// more — `start` boots a guest rather than refusing — and an unused
-    /// constant is how a dead exit code outlives the thing that used it.
-    #[cfg(not(target_os = "macos"))]
-    const UNIMPLEMENTED: u8 = 70;
     /// The policy could not be enforced, or the config is wrong.
     ///
     /// Distinct from a usage error: `21` §3.3 makes exit codes an API, and a
@@ -142,6 +136,9 @@ mod commands {
     const REFUSED: u8 = 77;
     /// Something failed while trying.
     const FAILED: u8 = 74;
+    /// A usage error — the top-level `USAGE`, re-exported here so the
+    /// commands module shares the one definition with `main`.
+    const USAGE: u8 = super::USAGE;
 
     /// Builds the context from this host and this directory.
     ///
@@ -271,7 +268,7 @@ mod commands {
     }
 
     /// `rachna init` — write a starting `rachna.nix`.
-    pub(crate) fn init() -> ExitCode {
+    pub(crate) fn init(template: Option<&str>) -> ExitCode {
         let Ok(context) = context() else {
             eprintln!("rachna: cannot determine this project");
             return ExitCode::from(FAILED);
@@ -281,16 +278,50 @@ mod commands {
             eprintln!("rachna: {} already exists", file.display());
             return ExitCode::from(REFUSED);
         }
-        // The default must BOOT on a stock machine. `tier = "allowlist"`
-        // cannot be enforced on macOS without root: the network broker's
-        // WAN side needs a /dev/bpf device, which is root-only there, and
-        // Rachna refuses to start with a policy it cannot enforce — so an
-        // allowlist default made the first `rachna start` fail with
-        // "this host cannot enforce it" on every non-root Mac (measured).
-        // Hence `tier = "none"` out of the box, with the cache grant left
-        // COMMENTED and the reason spelled out next to it. Packages are
-        // still fetched on the HOST by `rachna build` either way; the grant
-        // only covers nix commands run inside the guest.
+        // `--template <name>` copies a bundled example (examples/ in the repo,
+        // embedded at compile time) into the project directory — the whole
+        // directory, so `--template node-postgres` also lands server.js and
+        // start.sh, not just rachna.nix.
+        if let Some(name) = template {
+            let Some(files) = rachna::cli::bundled_example(name) else {
+                eprintln!(
+                    "rachna: unknown template {name:?} — bundled examples: {}",
+                    rachna::cli::EXAMPLE_NAMES.join(", ")
+                );
+                return ExitCode::from(USAGE);
+            };
+            for (name, _) in files {
+                if context.project_dir.join(name).exists() {
+                    eprintln!(
+                        "rachna: {} already exists — refusing to overwrite it",
+                        context.project_dir.join(name).display()
+                    );
+                    return ExitCode::from(REFUSED);
+                }
+            }
+            for (name, contents) in files {
+                if let Err(error) = std::fs::write(context.project_dir.join(name), contents) {
+                    eprintln!("rachna: cannot write {}: {error}", name);
+                    return ExitCode::from(FAILED);
+                }
+            }
+            println!(
+                "wrote the `{name}` example: {} files in {}",
+                files.len(),
+                context.project_dir.display()
+            );
+            println!("edit rachna.nix, then: rachna start");
+            return ExitCode::from(OK);
+        }
+        // The default must BOOT on a stock machine, no root. `allowlist`
+        // used to be unenforceable on a stock Mac (the data-path broker
+        // needs /dev/bpf, root-only) and Rachna refused to start with a
+        // policy it cannot enforce. Proxy mode fixed that: the guest gets
+        // no network device and only the enforcing CONNECT proxy, on macOS
+        // AND Linux — so the default ships `tier = "allowlist"` with just
+        // the nix cache, which is exactly what package installs need.
+        // There is no `rachna build`: declared packages install INSIDE the
+        // guest at boot, via the guest's own nix through that proxy.
         //
         // FLAT, not nested under `isolation`, and the difference is a real
         // gap rather than a style choice.
@@ -328,10 +359,9 @@ mod commands {
             "\n",
             "  # What it is ALLOWED to do. `none` = no network device at all\n",
             "  # (deny-by-default is structural). `allowlist` enforces the list\n",
-            "  # below per connection, host-side: on macOS the guest has no\n",
-            "  # network device at all and reaches the network only through a\n",
-            "  # CONNECT proxy rachna runs — no root needed. On Linux the list\n",
-            "  # is enforced on the data path (needs the tap helper).\n",
+            "  # below per connection, host-side, on macOS AND Linux: the guest\n",
+            "  # gets no network device at all and reaches the network only\n",
+            "  # through a CONNECT proxy rachna runs — no root needed.\n",
             "  tier = \"allowlist\";\n",
             "  profile = \"development\";\n",
             "  # The Nix binary cache, so `nix` inside the guest can fetch\n",
@@ -445,7 +475,7 @@ mod commands {
             }
             Ok(_) => {}
         }
-        let socket = context.paths().api_socket();
+        let socket = context.paths().supervisor_socket();
         // The api socket is bound before the guest's agent is connected, so
         // an exec in the first moments of a `start` gets 125 + "not
         // connected". Retry that specific answer; anything else is final.
@@ -533,7 +563,7 @@ mod commands {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        let socket = context.paths().api_socket();
+        let socket = context.paths().supervisor_socket();
         // The api socket is bound before the guest finishes booting, so the
         // first Shell can land while the shell channel is still connecting
         // (the supervisor answers 125 + "not connected" in that window).
@@ -1168,7 +1198,7 @@ mod commands {
         // listening". The connectors read slots the connects fill in
         // afterwards, so an early exec gets "not connected", not a missing
         // socket.
-        let api_socket = paths.api_socket();
+        let api_socket = paths.supervisor_socket();
         let agent_connector = guest.agent_connector();
         let shell_connector = guest.shell_connector();
         let _ = std::thread::Builder::new()
@@ -1208,7 +1238,39 @@ mod commands {
         drop(forward_tx);
 
         // Ready markers: `start` waits for these before reporting success,
-        // so the first `exec`/attach after "started" does not race the
+        // Waits for the guest to say it is up, rather than printing
+        // "started" the moment the hypervisor returns. `02` §6.3 measured a
+        // VM reporting Running with a guest that had produced nothing, so
+        // the console is the only honest evidence.
+        //
+        // A RESUMED guest is skipped: its services came back with its
+        // memory and it will never print the boot marker again, so waiting
+        // for one would time out on a working environment.
+        //
+        // THIS COMES BEFORE the agent/shell connects below: each connect
+        // retries for 30s from when it is CALLED, and on an image whose boot
+        // does real work first (the in-guest nix walk measured the vsock
+        // modules loading at 58s), the agent binds only around
+        // RACHNA-READY — a connect started at VM-start gives up at t=30s
+        // and `exec` then reports "agent not connected" on a healthy guest
+        // (measured on the Mac with the rebuilt image).
+        let up = guest.wait_for_console(
+            &plan.console_log,
+            GUEST_READY_MARKER,
+            std::time::Duration::from_secs(GUEST_BOOT_BUDGET_SECS),
+        );
+        if !up {
+            eprintln!(
+                "rachna: the guest did not finish starting within {GUEST_BOOT_BUDGET_SECS}s. \
+                 Its console is at {}",
+                plan.console_log.display()
+            );
+            let _ = guest.stop();
+            return ExitCode::from(FAILED);
+        }
+
+        // Ready markers: `start` reports success only once these are up, so
+        // the first `exec`/attach after "started" does not race the
         // connects (which can each take up to 30s on a slow boot).
         match guest.connect_agent() {
             Ok(()) => {
@@ -1230,29 +1292,6 @@ mod commands {
                 let _ = std::fs::remove_file(paths.shell_ready());
                 eprintln!("rachna: note — {error}");
             }
-        }
-
-        // Waits for the guest to say it is up, rather than printing
-        // "started" the moment the hypervisor returns. `02` §6.3 measured a
-        // VM reporting Running with a guest that had produced nothing, so
-        // the console is the only honest evidence.
-        //
-        // A RESUMED guest is skipped: its services came back with its
-        // memory and it will never print the boot marker again, so waiting
-        // for one would time out on a working environment.
-        let up = guest.wait_for_console(
-            &plan.console_log,
-            GUEST_READY_MARKER,
-            std::time::Duration::from_secs(GUEST_BOOT_BUDGET_SECS),
-        );
-        if !up {
-            eprintln!(
-                "rachna: the guest did not finish starting within {GUEST_BOOT_BUDGET_SECS}s. \
-                 Its console is at {}",
-                plan.console_log.display()
-            );
-            let _ = guest.stop();
-            return ExitCode::from(FAILED);
         }
 
         println!("started");
@@ -1342,6 +1381,20 @@ mod commands {
                     match guest.restore(&snapshot).and_then(|()| guest.resume()) {
                         Ok(()) => {
                             suspended = false;
+                            // The pre-suspend vsock connections died with the
+                            // pause: the fds in the agent/shell slots are
+                            // stale, and exec through them exits 125 (measured
+                            // on the Mac: suspend → resume → exec). Reconnect
+                            // both channels now the guest is running again.
+                            if let Err(error) =
+                                guest.connect_agent().and_then(|()| guest.connect_shell())
+                            {
+                                eprintln!(
+                                    "rachna: resumed, but the guest channels did not \
+                                     reconnect: {error} — `exec` may not work until the \
+                                     next restart"
+                                );
+                            }
                             // The snapshot is spent: leaving it would make
                             // `snapshots` list a session that is running.
                             let _ = std::fs::remove_file(&snapshot);
@@ -1413,7 +1466,17 @@ mod commands {
             }
 
             let state = guest.state();
-            if state != rachna::backend::macos_vm::VmState::Running {
+            // Only a TERMINAL state exits the supervisor. Paused/Transitioning
+            // must NOT: right after `resume`, VZ's start() is asynchronous and
+            // the state still reads Paused/Transitioning for a moment — exiting
+            // there killed the supervisor, and the next `exec` said "nothing is
+            // running" for a VM that was in fact coming back (measured on the
+            // Mac with a CLI-level suspend→resume→exec).
+            if matches!(
+                state,
+                rachna::backend::macos_vm::VmState::Stopped
+                    | rachna::backend::macos_vm::VmState::Failed
+            ) {
                 // SAYS WHY. A supervisor that exits silently is
                 // indistinguishable from one that crashed, and `stop` then
                 // reports "0 process(es)" for a guest that stopped on its
@@ -1514,8 +1577,8 @@ mod commands {
     ///
     /// Short enough that `rachna stop` feels immediate, long enough that a
     /// suspended project costs no measurable CPU — which it must, since
-    /// `02` §6.11 makes a held supervisor the price of resume.
-    #[cfg(target_os = "macos")]
+    /// `02` §6.11 makes a held supervisor the price of resume. Used by both
+    /// hold loops (macOS in-process, Linux supervising CH).
     const HOLD_TURN: std::time::Duration = std::time::Duration::from_millis(200);
 
     /// How long the supervisor gives its guest to shut itself down.
@@ -1731,7 +1794,7 @@ mod commands {
                 // and fails "not listening". Bounded: on an image without the
                 // guest agent the markers never appear, and "started" must
                 // still print.
-                let api = paths.api_socket();
+                let api = paths.supervisor_socket();
                 let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
                 while std::time::Instant::now() < ready_deadline {
                     if api.exists() && paths.agent_ready().exists() && paths.shell_ready().exists()
@@ -1822,17 +1885,459 @@ mod commands {
     /// rather than one with a `cfg` inside it.
     #[cfg(not(target_os = "macos"))]
     fn launch_approved(
-        _context: &run::Context,
-        _policy: &rachna::decide::Policy,
-        _exec: &rachna::exec::ExecSpec,
-        _proxy: bool,
+        context: &run::Context,
+        policy: &rachna::decide::Policy,
+        exec: &rachna::exec::ExecSpec,
+        proxy: bool,
     ) -> ExitCode {
-        eprintln!(
-            "rachna: the Linux launch path needs the guest bundle from \
-             `guest/flake.nix` (01 §7.0c). On macOS this works today; see \
-             ci/build-guest.sh for how the image is assembled."
+        use rachna::boot::{launch_for, provision_root, provision_state};
+
+        let image = match run::ensure_image(context, policy, exec) {
+            Ok(image) => image,
+            Err(error) => return report(&error),
+        };
+        let paths = context.paths();
+        let root = match provision_root(&image, &paths) {
+            Ok(root) => root,
+            Err(error) => {
+                eprintln!("rachna: {error}");
+                return ExitCode::from(FAILED);
+            }
+        };
+        let state = match provision_state(policy, &paths) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("rachna: {error}");
+                return ExitCode::from(FAILED);
+            }
+        };
+        let env_file_text = exec.variables_file_text();
+        let mut plan = launch_for(
+            policy,
+            &image,
+            &paths,
+            &context.project_dir,
+            &context.home,
+            rachna::boot::Volumes { root, state },
+            &rachna::boot::Boot {
+                proxy,
+                packages: &exec.packages,
+                env_file: Some(&env_file_text),
+            },
         );
-        ExitCode::from(UNIMPLEMENTED)
+        // `launch_for` writes `console=hvc0` because that is what VZ needs; on
+        // CH the measured-working combination is `--serial file=` with
+        // `console=ttyS0` (`04` §4.2, `05` §4.3 — the hvc0 variant produces
+        // zero output), so the Linux path rewrites the console device.
+        plan.cmdline = plan.cmdline.replace("console=hvc0", "console=ttyS0");
+
+        // Same pre-mount checks as macOS: the shim dir must exist to have an
+        // inode, the .git manifest is verified, and every share is checked
+        // against the exclusion set — refuse rather than half-protect.
+        if let Err(error) = std::fs::create_dir_all(paths.shim_dir()) {
+            eprintln!(
+                "rachna: cannot create {}: {error}",
+                paths.shim_dir().display()
+            );
+            return ExitCode::from(FAILED);
+        }
+        lock_check(context);
+        let exclusions = paths.exclusions(&context.project_dir);
+        for share in &plan.shares {
+            match rachna::exclusion::verify(&exclusions, &share.host_path) {
+                Ok(verdict) => {
+                    for advisory in verdict.advisories() {
+                        eprintln!("rachna: note — {advisory}");
+                    }
+                    let fatal = verdict.fatal_refusals();
+                    if !fatal.is_empty() {
+                        eprintln!(
+                            "rachna: refusing to share {} — the guest would reach \
+                             something no gate can make safe:",
+                            share.host_path.display()
+                        );
+                        for refusal in fatal {
+                            eprintln!("  {refusal}");
+                        }
+                        return ExitCode::from(REFUSED);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("rachna: {error}");
+                    return ExitCode::from(REFUSED);
+                }
+            }
+        }
+        for share in &plan.shares {
+            eprintln!(
+                "rachna: sharing {} as `{}`",
+                share.host_path.display(),
+                share.tag
+            );
+        }
+
+        // THE VSOCK BRIDGE (Linux/CH): the plan always carries a vsock UDS.
+        // In proxy mode the guest's only route out is its bridge to host
+        // port 41080, which CH dials onto `<uds>_41080` — accept there and
+        // relay to the iron-proxy gateway, which owns the allowlist decision.
+        // The runtime dir must exist BEFORE the listener binds into it:
+        // `supervise::start` creates it later, and measured on the minipc,
+        // binding `<runtime>/vsock.sock_41080` first failed with ENOENT and
+        // the whole start aborted after the gateway had already spawned.
+        if let Err(error) = std::fs::create_dir_all(paths.runtime_dir()) {
+            eprintln!(
+                "rachna: cannot create {}: {error}",
+                paths.runtime_dir().display()
+            );
+            return ExitCode::from(FAILED);
+        }
+        // So must the snapshots dir: it is in CH's LANDLOCK rules (vm.snapshot
+        // writes there while paused), and CH validates every rule path at
+        // startup — a missing one is a fatal LandlockPathDoesNotExist and the
+        // guest never boots (measured on the minipc).
+        if let Err(error) = std::fs::create_dir_all(paths.snapshot_dir()) {
+            eprintln!(
+                "rachna: cannot create {}: {error}",
+                paths.snapshot_dir().display()
+            );
+            return ExitCode::from(FAILED);
+        }
+        let uds = match plan.vsock_uds.clone() {
+            Some(uds) => uds,
+            // `launch_for` always sets it; if that invariant ever breaks,
+            // refuse rather than run a guest with no vsock bridge.
+            None => {
+                eprintln!("rachna: launch plan has no vsock socket; refusing to start unbridged");
+                return ExitCode::from(FAILED);
+            }
+        };
+        if plan.proxy {
+            let gateway = match rachna::ironproxy::spawn_gateway(policy) {
+                Ok(gateway) => gateway,
+                Err(error) => {
+                    eprintln!("rachna: {error}; refusing to start unenforced");
+                    return ExitCode::from(REFUSED);
+                }
+            };
+            let listener =
+                match rachna::vsock::guest_listener(&uds, rachna::proxy::PROXY_VSOCK_PORT) {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        eprintln!("rachna: cannot listen for the guest proxy: {error}");
+                        return ExitCode::from(FAILED);
+                    }
+                };
+            let _ = std::thread::Builder::new()
+                .name("rachna-vsock-proxy".to_owned())
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(stream) = stream else { continue };
+                        let addr = gateway.addr();
+                        std::thread::spawn(move || {
+                            let _ = rachna::vsock::relay_to_tcp(stream, addr);
+                        });
+                    }
+                });
+        }
+
+        // THE NETWORK BROKER: when the tier permits network, the plan carries
+        // the host end of the tap fd pair; the broker enforces per frame.
+        if let Some(net) = &plan.network {
+            let host = match net.host_fd.try_clone() {
+                Ok(fd) => std::fs::File::from(fd),
+                Err(_) => {
+                    eprintln!("rachna: cannot dup the network fd; refusing to start unenforced");
+                    return ExitCode::from(FAILED);
+                }
+            };
+            let ip = rachna::net::broker::wan_ip().unwrap_or(std::net::Ipv4Addr::LOCALHOST);
+            let policy = policy.clone();
+            let _ = std::thread::Builder::new()
+                .name("rachna-net-broker".to_owned())
+                .spawn(move || {
+                    let _ = rachna::net::broker::run(host, None, policy, ip);
+                });
+        }
+
+        // virtiofsd per share, then CH — the plan's ordering invariant is
+        // asserted in `StartPlan::is_correctly_ordered`. `shares_for` leaves
+        // `Share.socket` empty ("the socket is Linux's business"), so the
+        // Linux path fills it here: CH's `--fs socket=` and virtiofsd's
+        // `--socket` must name the SAME path, or CH dies with
+        // `ParseFsSockMissing` (measured on the minipc).
+        for share in &mut plan.shares {
+            share.socket = paths.share_socket(&share.tag);
+        }
+        let share_specs: Vec<(std::path::PathBuf, Vec<std::ffi::OsString>)> = plan
+            .shares
+            .iter()
+            .map(|share| {
+                let args = rachna::backend::linux::virtiofsd_args(&share.socket, &share.host_path);
+                (share.socket.clone(), args)
+            })
+            .collect();
+        let start_plan = rachna::supervise::StartPlan::new(plan.args(), share_specs);
+        assert!(start_plan.is_correctly_ordered());
+        let (running, mut children) =
+            match rachna::supervise::start(&start_plan, &paths.runtime_dir()) {
+                Ok(started) => started,
+                Err(error) => {
+                    eprintln!("rachna: cannot start the guest: {error}");
+                    return ExitCode::from(FAILED);
+                }
+            };
+        let _ = std::fs::write(rachna::supervise::state_file(&paths), running.to_text());
+
+        // THE API SOCKET on Linux: agent (42424) and shell (42425) channels
+        // are host→guest vsock connects through the CH UDS, wrapped in the
+        // same lazy-fd closures `serve_api` takes on macOS.
+        let api_socket = paths.supervisor_socket();
+        let agent_uds = uds.clone();
+        let agent_fd: std::sync::Arc<dyn Fn() -> Option<std::os::unix::io::OwnedFd> + Send + Sync> =
+            std::sync::Arc::new(move || {
+                rachna::vsock::connect(&agent_uds, rachna::agent::AGENT_VSOCK_PORT).ok()
+            });
+        let shell_uds = uds.clone();
+        let shell_fd: std::sync::Arc<dyn Fn() -> Option<std::os::unix::io::OwnedFd> + Send + Sync> =
+            std::sync::Arc::new(move || {
+                rachna::vsock::connect(&shell_uds, rachna::agent::SHELL_VSOCK_PORT).ok()
+            });
+        let _ = std::thread::Builder::new()
+            .name("rachna-api".to_owned())
+            .spawn(move || {
+                if let Err(error) = rachna::supervise::serve_api(&api_socket, agent_fd, shell_fd) {
+                    eprintln!(
+                        "rachna: the api socket on {} failed: {error}",
+                        api_socket.display()
+                    );
+                }
+            });
+
+        // PORT FORWARDING: same as macOS, but the guest side is a vsock
+        // connect to FORWARD_VSOCK_BASE + guest_port instead of a VZ call.
+        let (forward_tx, forward_rx) =
+            std::sync::mpsc::channel::<rachna::supervise::ForwardRequest>();
+        for grant in &policy.grants {
+            if let rachna::grant::Grant::Port { guest: g, host: h } = grant {
+                let (g, h) = (*g, *h);
+                let tx = forward_tx.clone();
+                std::thread::spawn(move || {
+                    if let Err(error) = rachna::supervise::forward_listener(h, g, tx) {
+                        eprintln!(
+                            "rachna: cannot listen on 127.0.0.1:{h} for guest port {g}: {error}"
+                        );
+                    }
+                });
+            }
+        }
+        drop(forward_tx);
+        {
+            let uds = uds.clone();
+            std::thread::spawn(move || {
+                while let Ok((port, reply)) = forward_rx.recv() {
+                    let fd =
+                        rachna::vsock::connect(&uds, rachna::agent::FORWARD_VSOCK_BASE + port).ok();
+                    let _ = reply.send(fd);
+                }
+            });
+        }
+
+        // Wait for the guest's own ready marker on the serial console — a VM
+        // reporting "running" has produced nothing yet (`02` §6.3).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let up = loop {
+            if let Ok(log) = std::fs::read_to_string(paths.console_log()) {
+                if log.contains("RACHNA-READY") {
+                    break true;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
+        if !up {
+            eprintln!(
+                "rachna: the guest did not finish starting within 180s. Its console is at {}",
+                paths.console_log().display()
+            );
+            let _ = rachna::supervise::stop_with(&running, &mut children);
+            return ExitCode::from(FAILED);
+        }
+        println!("started");
+        println!("  console: {}", paths.console_log().display());
+
+        // Hold until `stop` (or terminal close) asks for shutdown, then stop
+        // the children so the guest unmounts and syncs instead of dying.
+        //
+        // Suspend and resume are handled here too. On Linux the VM is the CH
+        // process this supervisor spawned, and CH's own API socket
+        // (`run/api.sock`) is how it is paused, snapshotted, restored and
+        // resumed (`04` §3 measured the flow with `ch-remote`; `chapi.rs`
+        // speaks the same protocol). The supervisor STAYS ALIVE while
+        // suspended, holding the snapshot, exactly as the macOS path does
+        // (`02` §6.11).
+        let request = rachna::supervise::shutdown_request(&paths);
+        let suspend = rachna::supervise::suspend_request(&paths);
+        let resume = rachna::supervise::resume_request(&paths);
+        let held_marker = rachna::supervise::held_marker(&paths);
+        let api = paths.api_socket();
+        let mut held: Option<rachna::snapshots::SnapshotName> = None;
+        {
+            use signal_hook::{
+                consts::{SIGHUP, SIGTERM},
+                iterator::Signals,
+            };
+            let mut signals = match Signals::new([SIGHUP, SIGTERM]) {
+                Ok(signals) => signals,
+                Err(error) => {
+                    eprintln!("rachna: cannot watch for hangup: {error}");
+                    let _ = rachna::supervise::stop_with(&running, &mut children);
+                    return ExitCode::from(FAILED);
+                }
+            };
+            let request_for_signal = request.clone();
+            std::thread::spawn(move || {
+                for signal in signals.forever() {
+                    let _ = std::fs::write(
+                        &request_for_signal,
+                        format!("signal {signal}\n").as_bytes(),
+                    );
+                }
+            });
+        }
+        loop {
+            // Cloned so the `held = None` assignments below do not fight the
+            // borrow — the name is a short String, so this is not a hot path.
+            if let Some(chosen) = held.clone() {
+                // SUSPENDED: the guest is paused with its state on disk; this
+                // process exists only to be the thing that can restore it.
+                if resume.exists() {
+                    let _ = std::fs::remove_file(&resume);
+                    let snapshot = chosen.backend_path(&paths);
+                    // Resume is just UNPAUSE here: the CH process was never
+                    // stopped, so the VM is still in memory, paused. (CH's
+                    // `vm.restore` API refuses a live process — "VM is already
+                    // created", measured on the minipc — restore is for a NEW
+                    // process, which this design does not do: the supervisor
+                    // outlives the suspend, `02` §6.11.)
+                    match rachna::chapi::resume(&api) {
+                        Ok(()) => {
+                            // The parked copy is spent: leaving it would make
+                            // `snapshots` list a session that is running.
+                            let _ = std::fs::remove_dir_all(&snapshot);
+                            let _ = std::fs::remove_file(&held_marker);
+                            held = None;
+                            eprintln!("rachna: resumed `{chosen}`");
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "rachna: could not resume the paused VM ({error}). \
+                                 The suspended session is lost; `rachna start` boots \
+                                 fresh and the state volume is intact."
+                            );
+                            let _ = std::fs::remove_dir_all(&snapshot);
+                            // The held marker STAYS: it is what tells the `resume`
+                            // CLI this was a failure (the supervisor exits) rather
+                            // than a success (snapshot and marker both gone).
+                            let _ = rachna::supervise::stop_with(&running, &mut children);
+                            return ExitCode::from(FAILED);
+                        }
+                    }
+                    continue;
+                }
+                if request.exists() {
+                    // Stopped while suspended: the snapshot goes, because
+                    // `stop` means the session is over — and a snapshot no
+                    // live process can restore is one `snapshots` would list
+                    // and `resume` could not honour. SAID OUT LOUD.
+                    if let Some(name) = held.take() {
+                        eprintln!(
+                            "rachna: discarding snapshot `{name}` — `stop` ends \
+                             the session. Use `rachna suspend` alone to keep it parked."
+                        );
+                        let _ = std::fs::remove_dir_all(name.backend_path(&paths));
+                    }
+                    let _ = std::fs::remove_file(&held_marker);
+                    let _ = rachna::supervise::stop_with(&running, &mut children);
+                    return ExitCode::from(OK);
+                }
+                std::thread::sleep(HOLD_TURN);
+                continue;
+            }
+
+            // `rachna suspend` asks here. Checked BEFORE the shutdown
+            // request: the two are different files precisely so a suspend
+            // cannot be mistaken for a stop.
+            if suspend.exists() {
+                // The NAME comes from the request: this process does the
+                // saving and would otherwise have to guess which one to write.
+                let requested = std::fs::read_to_string(&suspend).unwrap_or_default();
+                let _ = std::fs::remove_file(&suspend);
+                let Ok(chosen) = rachna::snapshots::SnapshotName::new(requested.trim()) else {
+                    eprintln!(
+                        "rachna: `{}` is not a usable snapshot name, so nothing was saved",
+                        requested.trim()
+                    );
+                    continue;
+                };
+                let snapshot = chosen.backend_path(&paths);
+                // CH requires the destination to be an EXISTING EMPTY
+                // directory — measured on the minipc: a missing one fails
+                // with HTTP 500 "Destination is not a directory". So a stale
+                // snapshot is removed and a fresh empty one created.
+                let _ = std::fs::remove_dir_all(&snapshot);
+                if let Err(error) = std::fs::create_dir_all(&snapshot) {
+                    eprintln!("rachna: cannot prepare {}: {error}", snapshot.display());
+                    continue;
+                }
+                // pause -> snapshot (`04` §3: snapshot requires pause first).
+                // The guest STAYS paused; this process does NOT exit.
+                let destination = rachna::chapi::file_url(&snapshot);
+                let outcome = rachna::chapi::pause(&api)
+                    .and_then(|()| rachna::chapi::snapshot(&api, &destination));
+                if let Err(error) = outcome {
+                    eprintln!("rachna: could not suspend: {error}");
+                    // The snapshot may be partial, and `24` §6 measured a
+                    // partial snapshot restoring with no error at all — so a
+                    // failed save must not leave a directory `resume` would
+                    // trust. The guest is unfrozen so the session keeps running.
+                    let _ = std::fs::remove_dir_all(&snapshot);
+                    let _ = rachna::chapi::resume(&api);
+                    continue;
+                }
+                // Recorded beside the snapshot so the next resume can ask
+                // whether the grants widened (`run.rs` owns the verdict).
+                if let Err(error) = run::record_snapshot_grants(context, policy) {
+                    eprintln!("rachna: could not record the snapshot's grants: {error}");
+                }
+                let _ = std::fs::write(&held_marker, format!("{chosen}\n"));
+                eprintln!("rachna: suspended as `{chosen}`, holding the configuration");
+                held = Some(chosen);
+                continue;
+            }
+
+            // A supervisor whose hypervisor died is a ZOMBIE: the VM is
+            // gone, so holding a record forever is exactly the stale state
+            // `status --all` then has to sweep (measured on the minipc: a
+            // SIGKILLed CH left `rachna start` alive and looking running).
+            if let Some(pid) = rachna::supervise::hypervisor_pid(&running) {
+                if !rachna::supervise::is_running(pid) {
+                    eprintln!(
+                        "rachna: the hypervisor (pid {pid}) is gone, so the supervisor is exiting"
+                    );
+                    let _ = rachna::supervise::stop_with(&running, &mut children);
+                    return ExitCode::from(OK);
+                }
+            }
+
+            if request.exists() {
+                break;
+            }
+            std::thread::sleep(HOLD_TURN);
+        }
+        let _ = rachna::supervise::stop_with(&running, &mut children);
+        ExitCode::from(OK)
     }
 
     /// What the guest prints when it is ready.
@@ -1888,17 +2393,33 @@ mod commands {
             return ExitCode::from(OK);
         }
 
+        // Refuse FAST when the hypervisor cannot snapshot at all, rather
+        // than writing the request and waiting out the whole budget — a
+        // hang that looks like a slow disk. `Capabilities` describes the
+        // backend as configured, so this is the honest answer, not a
+        // downgrade.
+        if !backend_capabilities().memory_snapshot {
+            eprintln!(
+                "rachna: this host's hypervisor cannot snapshot memory; \
+                 the VM keeps running — `rachna stop` tears it down"
+            );
+            return ExitCode::from(REFUSED);
+        }
+
         let paths = context.paths();
         let chosen = match resolve_name(name) {
             Ok(chosen) => chosen,
             Err(code) => return code,
         };
         let request = rachna::supervise::suspend_request(&paths);
-        let snapshot = chosen.path(&paths);
+        let snapshot = chosen.backend_path(&paths);
         // Any previous snapshot goes first, so "the file appeared" below is
         // about THIS suspend. Without that, a stale snapshot would make
-        // `suspend` report success instantly having done nothing.
+        // `suspend` report success instantly having done nothing. The
+        // snapshot is a file on macOS but a DIRECTORY on Linux/CH, so both
+        // removal forms are tried.
         let _ = std::fs::remove_file(&snapshot);
+        let _ = std::fs::remove_dir_all(&snapshot);
 
         // The request carries the NAME. The supervisor holds the VM and so
         // does the saving; without the name in the file it would have to
@@ -1912,16 +2433,23 @@ mod commands {
         // supervisor deliberately stays alive while suspended — `02` §6.11
         // measured that only the object which saved can restore — so
         // waiting for it to die would time out on a successful suspend.
+        //
+        // Completion is "the snapshot exists AND the supervisor wrote its
+        // held marker". On Linux/CH the snapshot is a directory whose size
+        // never grows, so the file-settle below cannot see completion there;
+        // the held marker is written only after CH's snapshot call returned
+        // success, which is the stronger signal on both platforms.
+        let held = rachna::supervise::held_marker(&paths);
         let deadline = std::time::Instant::now() + SUSPEND_BUDGET;
         while std::time::Instant::now() < deadline {
-            if snapshot.exists() {
-                // The file exists; wait for it to stop growing, or a
-                // report could name half a snapshot. `24` §6 measured a
-                // two-of-three snapshot restoring with no error at all,
-                // which is why "it appeared" is not enough.
+            if snapshot.exists() && held.exists() {
+                // The snapshot exists; on macOS also wait for it to stop
+                // growing, or a report could name half a snapshot. `24` §6
+                // measured a two-of-three snapshot restoring with no error
+                // at all, which is why "it appeared" is not enough.
                 let mut last = 0_u64;
                 for _ in 0..SUSPEND_SETTLE_TURNS {
-                    let size = std::fs::metadata(&snapshot).map_or(0, |m| m.len());
+                    let size = rachna::snapshots::size_on_disk(&snapshot);
                     if size > 0 && size == last {
                         println!("suspended as `{chosen}` ({} MiB)", size / 1024 / 1024);
                         println!("  resume it with: rachna resume {chosen}");
@@ -1989,7 +2517,13 @@ mod commands {
             Ok(chosen) => chosen,
             Err(code) => return code,
         };
-        let snapshot = chosen.path(&paths);
+        let snapshot = chosen.backend_path(&paths);
+        // Same fast refusal as suspend: restoring a memory snapshot needs the
+        // same hypervisor capability that wrote it.
+        if !backend_capabilities().memory_snapshot {
+            eprintln!("rachna: this host's hypervisor cannot restore memory snapshots");
+            return ExitCode::from(REFUSED);
+        }
         if !snapshot.exists() {
             // Shows WHAT IS there, not just that this one is not. A user who
             // misremembered a name wants the list, and `00` §3.3's rule is
@@ -2022,15 +2556,16 @@ mod commands {
         if running.is_empty() {
             run::clear_stale_record(&context);
             eprintln!(
-                "rachna: the suspended session is gone. Virtualization.framework \
-                 can only restore a snapshot through the process that wrote it \
-                 (02 §6.11), and that process is no longer running."
+                "rachna: the suspended session is gone — the supervisor that \
+                 held the snapshot is no longer running (02 §6.11: only the \
+                 process that saved can restore)."
             );
             eprintln!(
                 "  your data is safe: it lives on the state volume, not in the \
                  snapshot. `rachna start` boots fresh and the database comes back."
             );
             let _ = std::fs::remove_file(&snapshot);
+            let _ = std::fs::remove_dir_all(&snapshot);
             return ExitCode::from(FAILED);
         }
 
@@ -2040,23 +2575,21 @@ mod commands {
             return ExitCode::from(FAILED);
         }
 
-        // The supervisor deletes the snapshot once it has restored, so its
-        // disappearance is the signal — and it is the supervisor's OWN
-        // verdict rather than a side effect that merely correlates with
-        // success, which is the mistake `02` §6.11 records.
+        // Success is "the snapshot AND the held marker are both gone while
+        // the supervisor is still alive". A FAILED resume also deletes the
+        // snapshot — so liveness is checked FIRST: the supervisor exits on
+        // failure and stays alive on success, and "the file disappeared"
+        // alone cannot tell those apart (measured on the minipc: a failed
+        // CH restore was reported as `resumed`).
+        let held = rachna::supervise::held_marker(&paths);
         let deadline = std::time::Instant::now() + RESUME_BUDGET;
         while std::time::Instant::now() < deadline {
-            if !snapshot.exists() {
-                println!("resumed `{chosen}`");
-                println!("  console: {}", paths.console_log().display());
-                println!("  stop it with: rachna stop");
-                return ExitCode::from(OK);
-            }
             match run::already_running(&context) {
                 Ok(now) if now.is_empty() => {
                     run::clear_stale_record(&context);
                     eprintln!(
-                        "rachna: the supervisor exited while resuming. Its log is at {}",
+                        "rachna: the supervisor exited while resuming — the resume FAILED. \
+                         Its log is at {}",
                         paths.runtime_dir().join("supervisor.log").display()
                     );
                     return ExitCode::from(FAILED);
@@ -2066,6 +2599,12 @@ mod commands {
                     eprintln!("rachna: {error}");
                     return ExitCode::from(FAILED);
                 }
+            }
+            if !snapshot.exists() && !held.exists() {
+                println!("resumed `{chosen}`");
+                println!("  console: {}", paths.console_log().display());
+                println!("  stop it with: rachna stop");
+                return ExitCode::from(OK);
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
@@ -2111,6 +2650,90 @@ mod commands {
 
         print!("{}", rachna::snapshots::render(&found, held.as_ref()));
         ExitCode::from(OK)
+    }
+
+    /// `rachna completions <shell>` — print the script to stdout, so
+    /// `source <(rachna completions bash)` works without a temp file.
+    ///
+    /// An unknown shell is a USAGE error (64) naming the shells we ship,
+    /// not a silent empty script a user would source into nothing.
+    pub(crate) fn completions(shell: &str) -> ExitCode {
+        match rachna::cli::completions_script(shell) {
+            Some(script) => {
+                print!("{script}");
+                ExitCode::from(OK)
+            }
+            None => {
+                eprintln!(
+                    "rachna: unknown shell {shell:?} — scripts for: {}",
+                    rachna::cli::COMPLETION_SHELLS.join(", ")
+                );
+                ExitCode::from(USAGE)
+            }
+        }
+    }
+
+    /// `rachna logs [-f]` — print the guest's serial console log; `-f` keeps
+    /// following it, like `tail -f` on the file `start` prints.
+    ///
+    /// Nothing here has booted yet is a REFUSAL (77), not a failure: the log
+    /// is evidence of a boot, and there being none is an answer, not an error.
+    pub(crate) fn logs(follow: bool) -> ExitCode {
+        let context = match context() {
+            Ok(context) => context,
+            Err(why) => {
+                eprintln!("rachna: {why}");
+                return ExitCode::from(FAILED);
+            }
+        };
+        match rachna::run::read_console_log(&context) {
+            Err(why) => {
+                eprintln!("rachna: {why}");
+                ExitCode::from(REFUSED)
+            }
+            Ok(contents) => {
+                print!("{contents}");
+                if follow {
+                    follow_console(&context.paths().console_log());
+                }
+                ExitCode::from(OK)
+            }
+        }
+    }
+
+    /// Tails the console log until killed. Lives here rather than in the
+    /// library because nothing about a follow loop is testable without a
+    /// process; what IS tested is [`rachna::run::read_console_log`], which
+    /// decides whether there is anything to follow.
+    fn follow_console(path: &std::path::Path) -> ! {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!("rachna: cannot follow {}: {error}", path.display());
+                std::process::exit(i32::from(FAILED));
+            }
+        };
+        let mut offset = file.metadata().map_or(0, |meta| meta.len());
+        loop {
+            // A new boot truncates and reuses the file: if it shrank under
+            // us, start over rather than sitting at a stale offset forever.
+            if let Ok(meta) = std::fs::metadata(path) {
+                if meta.len() < offset {
+                    offset = 0;
+                }
+            }
+            if file.seek(SeekFrom::Start(offset)).is_ok() {
+                let mut buf = Vec::new();
+                if file.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    let mut out = std::io::stdout().lock();
+                    let _ = out.write_all(&buf);
+                    let _ = out.flush();
+                    offset += buf.len() as u64;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
     }
 
     /// Validates a snapshot name, or explains why it cannot be one.
@@ -2166,6 +2789,14 @@ mod commands {
     /// `status --all`: every project with a live VM, across the whole
     /// rachna root — the answer to "what did I leave running".
     fn status_all(context: &run::Context) -> ExitCode {
+        // SELF-CLEANING: a record whose pids are all dead is a crashed or
+        // killed supervisor, not a running VM — delete it (and its ephemeral
+        // runtime files) rather than listing it forever. Said on stderr so
+        // stdout stays machine-readable.
+        let swept = run::sweep_stale(&context.rachna_root);
+        if swept > 0 {
+            eprintln!("rachna: cleaned {swept} stale project record(s) whose processes are gone");
+        }
         let list = match run::all_running(&context.rachna_root) {
             Ok(list) => list,
             Err(error) => {
@@ -2225,6 +2856,10 @@ mod commands {
         let held = rachna::snapshots::held_by_supervisor(&paths);
 
         if running.is_empty() {
+            // SELF-CLEANING: if a record exists here it names no live
+            // process, so remove it and its ephemeral runtime files now
+            // rather than leaving a dead project's state on disk.
+            run::clear_stale_record(&context);
             println!("stopped");
         } else if let Some(name) = &held {
             // SUSPENDED is not STOPPED, and saying "stopped" for a project

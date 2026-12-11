@@ -129,6 +129,11 @@ pub struct Launch {
     pub console_log: PathBuf,
     /// The API socket, for `ch-remote`.
     pub api_socket: PathBuf,
+    /// Where `vm.snapshot` writes while the VM is paused. CH runs under
+    /// landlock, so this directory must be in its rules or the snapshot
+    /// write fails with EACCES (measured on the minipc: HTTP 500
+    /// "Error creating VM config snapshot file: Permission denied").
+    pub snapshot_dir: Option<PathBuf>,
     /// Host-mediated networking: `None` when the policy's tier is `none`
     /// (no device at all — deny-by-default is structural, `03` §1).
     ///
@@ -145,6 +150,12 @@ pub struct Launch {
     /// (`crate::proxy`), so the policy is enforced per-connection without
     /// root. Mutually exclusive with `network` — `network` is `None` here.
     pub proxy: bool,
+    /// The vsock UDS path (`--vsock cid=3,socket=…` — CH v54's key is
+    /// `socket`, Firecracker's is `uds_path`; measured: CH rejects
+    /// `uds_path` with "Unknown option"). Present in EVERY tier, not just
+    /// proxy mode: the agent (42424) and shell (42425) channels ride vsock
+    /// even with no network device. Handled host-side by `crate::vsock`.
+    pub vsock_uds: Option<PathBuf>,
 }
 
 /// One end of the data path for host-mediated networking.
@@ -222,9 +233,21 @@ impl Launch {
             self.api_socket.clone().into(),
         ];
 
-        if !self.disks.is_empty() {
-            args.push("--disk".into());
-            for disk in &self.disks {
+        // vsock in every tier: the agent/shell channels need it even with no
+        // network device, and proxy mode's guest→host 41080 rides it too.
+        if let Some(uds) = &self.vsock_uds {
+            args.push("--vsock".into());
+            args.push(format!("cid={},socket={}", crate::vsock::GUEST_CID, uds.display()).into());
+        }
+
+        for disk in &self.disks {
+            {
+                // `--disk` takes ONE value: it must be repeated per disk.
+                // Pushing the flag once and then every spec makes the second
+                // `path=…` a stray positional — measured on the minipc: CH
+                // booted the kernel but attached no block device, so the
+                // initramfs died with "mounting /dev/vda: No such device".
+                args.push("--disk".into());
                 let mut spec = OsString::from("path=");
                 spec.push(&disk.path);
                 // REQUIRED from CH v54. Measured on v54.0.0: omitting it is a
@@ -319,6 +342,12 @@ impl Launch {
         rule(&self.initrd, "r");
         for disk in &self.disks {
             rule(&disk.path, if disk.read_only { "r" } else { "rw" });
+        }
+        // The snapshot destination exists already (the project's durable
+        // tree creates it), so it can be named directly — unlike the paths
+        // below, which CH creates itself.
+        if let Some(dir) = &self.snapshot_dir {
+            rule(dir, "rw");
         }
 
         // These do NOT exist yet, so the rule names the directory. Collected
@@ -504,8 +533,10 @@ mod tests {
             }],
             console_log: PathBuf::from("/p/console.log"),
             api_socket: PathBuf::from("/p/api.sock"),
+            snapshot_dir: Some(PathBuf::from("/p/snapshots")),
             network: None,
             proxy: false,
+            vsock_uds: None,
         }
     }
 
@@ -593,12 +624,23 @@ mod tests {
         // why snapshot.rs records the order: restoring into a swapped config
         // would hand the guest its state disk as its closure.
         let args = rendered(&launch());
-        let start = args.iter().position(|a| a == "--disk").expect("--disk");
+        // `--disk` takes ONE value and must be REPEATED per disk: a single
+        // flag followed by two `path=…` specs leaves the second a stray
+        // positional and CH attaches no block device at all (measured on the
+        // minipc: kernel booted, initramfs died on "mounting /dev/vda: No
+        // such device"). So assert flag-then-value pairs, in order.
+        let disk_flags: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| *a == "--disk")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(disk_flags.len(), 2, "one --disk per disk, got {args:?}");
         assert_eq!(
-            args[start + 1],
+            args[disk_flags[0] + 1],
             "path=/p/closure.img,image_type=raw,readonly=on"
         );
-        assert_eq!(args[start + 2], "path=/p/state.img,image_type=raw");
+        assert_eq!(args[disk_flags[1] + 1], "path=/p/state.img,image_type=raw");
     }
 
     #[test]
@@ -774,6 +816,14 @@ mod tests {
             "/dev/kvm",
             launch.kernel.to_str().expect("utf8"),
             launch.initrd.to_str().expect("utf8"),
+            // The snapshot destination: without this rule `vm.snapshot`
+            // fails under landlock with EACCES (measured on the minipc).
+            launch
+                .snapshot_dir
+                .as_ref()
+                .expect("set")
+                .to_str()
+                .expect("utf8"),
         ] {
             assert!(
                 rules.iter().any(|rule| rule.contains(required)),
@@ -910,6 +960,16 @@ mod tests {
         // And it is still snapshottable, because shared=on does not depend
         // on there being a share.
         assert!(args_support_snapshot(&bare.args()));
+    }
+
+    #[test]
+    fn vsock_uds_emits_cid_and_path_when_set() {
+        let mut l = launch();
+        assert!(!rendered(&l).contains(&"--vsock".to_owned()));
+        l.vsock_uds = Some(PathBuf::from("/p/run/vsock.sock"));
+        let args = rendered(&l);
+        let at = args.iter().position(|a| a == "--vsock").expect("--vsock");
+        assert_eq!(args[at + 1], "cid=3,socket=/p/run/vsock.sock");
     }
 
     #[test]

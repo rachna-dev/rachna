@@ -1,7 +1,8 @@
 # The smallest useful environment: two tools, no network.
 {
-  # Any nixpkgs name. Fetched HOST-side into a project image on first
-  # `rachna start` (later starts are instant); the guest itself never fetches.
+  # Any nixpkgs name. Installed INSIDE the guest at the first `start` that
+  # declares them (the guest's own nix, through the enforcing proxy);
+  # later starts of the same project are instant.
   environment.packages = [
     "ripgrep"
     "jq"

@@ -663,8 +663,95 @@ for module in fuse virtiofs; do
   cp "$MODULES/$FUSEDIR/$module.ko.xz" "$INITRAMFS/$FUSEDIR/" 2>/dev/null \
     || cp "$MODULES/$FUSEDIR/$module.ko" "$INITRAMFS/$FUSEDIR/"
 done
+# virtio_pci + virtio_blk: on x86_64 nixpkgs builds them as MODULES, and the
+# initramfs is what must load them before /dev/vda exists — measured on the
+# minipc: without these, CH's disks enumerate on PCI (1af4:1042) but no
+# driver binds, so the init's `mount /dev/vda` fails with ENXIO and the
+# guest drops to a shell ("RACHNA-INITRAMFS-FAILED"). aarch64 has them
+# built in, which is why macOS never noticed.
+VIRTIO_PCI_DIR="lib/modules/$MODVER/kernel/drivers/virtio"
+VIRTIO_BLK_DIR="lib/modules/$MODVER/kernel/drivers/block"
+# aarch64 nixpkgs builds virtio_pci/virtio_blk INTO the kernel (CONFIG=y),
+# so the .ko files do not exist there — requiring them aborted every aarch64
+# build with "missing virtio_blk" even though the guest would boot fine.
+# x86_64 builds them as modules and the initramfs must load them, so there
+# they stay mandatory.
+if [ "$ARCH" = "x86_64" ]; then
+  mkdir -p "$INITRAMFS/$VIRTIO_PCI_DIR" "$INITRAMFS/$VIRTIO_BLK_DIR"
+  # The whole drivers/virtio dir, not a hand-picked list: on 6.18 virtio_pci
+  # depends on virtio_pci_modern_dev/virtio_pci_legacy_dev and virtio.ko on
+  # virtio_ring — missing any one fails insmod with "unknown symbol" (measured
+  # on the minipc, three rounds). The dir is a few hundred KB.
+  # `shopt -s nullglob`: every module here is .ko.xz, so a bare *.ko glob stays
+  # LITERAL in bash, cp fails on it, and the `|| exit 1` aborts the whole build
+  # while leaving the previous image in place (measured on the minipc).
+  shopt -s nullglob
+  for module in "$MODULES/$VIRTIO_PCI_DIR"/*.ko "$MODULES/$VIRTIO_PCI_DIR"/*.ko.xz; do
+    cp "$module" "$INITRAMFS/$VIRTIO_PCI_DIR/" \
+      || { echo "missing $module — /dev/vda will never appear on x86_64" >&2; exit 1; }
+  done
+  shopt -u nullglob
+  # Exactly one module name, but kept as a loop so the .ko.xz/.ko fallback and
+  # the error message read the same as the virtio_pci glob loop above it.
+  # shellcheck disable=SC2043 # single-element loop is deliberate (see comment)
+  for module in virtio_blk; do
+    cp "$MODULES/$VIRTIO_BLK_DIR/$module.ko.xz" "$INITRAMFS/$VIRTIO_BLK_DIR/" 2>/dev/null \
+      || cp "$MODULES/$VIRTIO_BLK_DIR/$module.ko" "$INITRAMFS/$VIRTIO_BLK_DIR/" \
+      || { echo "missing $module — /dev/vda will never appear on x86_64" >&2; exit 1; }
+  done
+fi
+# ext4 + jbd2: the root disk is ext4, and on this kernel ext4 is a MODULE —
+# without it, `mount -t ext4 /dev/vda` fails with ENODEV ("No such device")
+# even though the block device exists (measured on the minipc).
+# ext4's full dependency set: mbcache (fs/mbcache.ko) and crc16
+# (lib/crc/crc16.ko) — missing either fails insmod with "unknown symbol"
+# (measured on the minipc).
+# Same explicit style as the virtio_blk loop above (a function indirection
+# silently matched nothing once — measured; explicit loops fail loudly).
+# ext4/jbd2/mbcache/crc16 are x86_64-only too: aarch64 builds ext4 into the
+# kernel, so the .ko files do not exist there and requiring them aborted
+# every aarch64 build.
+if [ "$ARCH" = "x86_64" ]; then
+  for pair in "kernel/fs/ext4:ext4" "kernel/fs/jbd2:jbd2" "kernel/fs:mbcache" "kernel/lib/crc:crc16"; do
+    rel="${pair%%:*}"; name="${pair#*:}"
+    mkdir -p "$INITRAMFS/lib/modules/$MODVER/$rel"
+    cp "$MODULES/lib/modules/$MODVER/$rel/$name.ko.xz" "$INITRAMFS/lib/modules/$MODVER/$rel/" 2>/dev/null \
+      || cp "$MODULES/lib/modules/$MODVER/$rel/$name.ko" "$INITRAMFS/lib/modules/$MODVER/$rel/" \
+      || { echo "missing $name in $rel" >&2; exit 1; }
+  done
+fi
 chmod -R u+w "$INITRAMFS/lib/modules"
 find "$INITRAMFS/lib/modules" -name '*.ko.xz' -exec "$XZ/bin/xz" -d {} \;
+
+# SELF-VERIFICATION: the initramfs must contain every module the init
+# insmods, or the guest drops to a shell on a headless boot with no host-side
+# clue why. Measured on the minipc: a copy step that silently matched nothing
+# shipped an image without ext4/virtio_blk and every boot failed ENXIO.
+# Fail the BUILD here, not the boot.
+# The virtio_pci/virtio_blk entries are x86_64-only: on aarch64 they are
+# built into the kernel and never appear as .ko (see the copy block above).
+REQUIRED_MODULES="
+  kernel/fs/fuse/fuse.ko
+  kernel/fs/fuse/virtiofs.ko
+"
+if [ "$ARCH" = "x86_64" ]; then
+  REQUIRED_MODULES="$REQUIRED_MODULES
+  kernel/drivers/virtio/virtio_ring.ko
+  kernel/drivers/virtio/virtio.ko
+  kernel/drivers/virtio/virtio_pci_legacy_dev.ko
+  kernel/drivers/virtio/virtio_pci_modern_dev.ko
+  kernel/drivers/virtio/virtio_pci.ko
+  kernel/drivers/block/virtio_blk.ko
+  kernel/lib/crc/crc16.ko
+  kernel/fs/mbcache.ko
+  kernel/fs/jbd2/jbd2.ko
+  kernel/fs/ext4/ext4.ko
+"
+fi
+for required in $REQUIRED_MODULES; do
+  test -f "$INITRAMFS/lib/modules/$MODVER/$required" \
+    || { echo "initramfs is missing $required — the guest would not boot" >&2; exit 1; }
+done
 
 ( cd "$INITRAMFS"
   # `cat` is NOT optional: the declared-mount loop reads
@@ -684,8 +771,29 @@ find "$INITRAMFS/lib/modules" -name '*.ko.xz' -exec "$XZ/bin/xz" -d {} \;
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
+# x86_64 builds virtio as modules (aarch64 has them built in): load them
+# BEFORE waiting for /dev/vda, or the wait below times out on CH. Glob the
+# module dir — the heredoc is quoted, so build-time vars are NOT expanded.
+# ORDER MATTERS, measured on the minipc: virtio.ko needs virtio_break_device
+# from virtio_ring.ko, and virtio_pci needs vp_* from virtio.ko — loading in
+# the wrong order fails every insmod with "unknown symbol".
+insmod /lib/modules/*/kernel/drivers/virtio/virtio_ring.ko
+insmod /lib/modules/*/kernel/drivers/virtio/virtio.ko
+insmod /lib/modules/*/kernel/drivers/virtio/virtio_pci_legacy_dev.ko
+insmod /lib/modules/*/kernel/drivers/virtio/virtio_pci_modern_dev.ko
+insmod /lib/modules/*/kernel/drivers/virtio/virtio_pci.ko
+insmod /lib/modules/*/kernel/drivers/block/virtio_blk.ko
+# ext4 root: deps first — crc16, mbcache, jbd2 — then ext4 itself.
+insmod /lib/modules/*/kernel/lib/crc/crc16.ko
+insmod /lib/modules/*/kernel/fs/mbcache.ko
+insmod /lib/modules/*/kernel/fs/jbd2/jbd2.ko
+insmod /lib/modules/*/kernel/fs/ext4/ext4.ko
 i=0
-while [ $i -lt 20 ]; do [ -b /dev/vda ] && break; sleep 0.25; i=$((i+1)); done
+# Integer sleep only: busybox `sleep 0.25` can fail on a fractional arg,
+# which makes this loop spin 20 times in milliseconds and mount BEFORE
+# virtio_blk binds (measured on the minipc: vda appears at ~0.48s, mount
+# attempted at ~0.46s → ENXIO). 20 × 1s is the budget.
+while [ $i -lt 20 ]; do [ -b /dev/vda ] && break; sleep 1; i=$((i+1)); done
 mount -t ext4 /dev/vda /mnt || { echo "RACHNA-INITRAMFS-FAILED"; exec sh; }
 
 # THE WORKSPACE IS MOUNTED HERE, before switch_root — and that is the
@@ -761,8 +869,19 @@ mkdir -p "$OUT"
 # declaration meant the build needed 2 GiB of free disk to assemble ~700
 # MB of files. It failed on exactly that, twice.
 CONTENT_MB=$(du -sm "$ROOT" | cut -f1)
-IMAGE_MB=$(( CONTENT_MB + CONTENT_MB / 2 + 256 ))
-say "root image: ${CONTENT_MB}MB of content -> ${IMAGE_MB}MB image"
+# HEADROOM is at least 2 GiB on top of content: declared environment.packages
+# install into the guest's /nix/store ON THE ROOT DISK at boot, and measured
+# in the dogfood run, rustc+gcc+cargo filled a content-sized (~1 GiB) root
+# exactly ("No space left on device" in nix-install.log). Sparse zeros
+# compress away in the published archive, so the cost is guest disk, not
+# download size.
+HEADROOM=$(( CONTENT_MB / 2 ))
+# Measured in the dogfood run: 2 GiB of headroom filled exactly when
+# cargo+rustc+gcc installed ("No space left on device"); those closures are
+# ~2 GiB. 4 GiB leaves room for a real project's toolchain.
+[ "$HEADROOM" -lt 4096 ] && HEADROOM=4096
+IMAGE_MB=$(( CONTENT_MB + HEADROOM + 256 ))
+say "root image: ${CONTENT_MB}MB of content -> ${IMAGE_MB}MB image (${HEADROOM}MB headroom for in-guest package installs)"
 # BUILT AT ITS DESTINATION, not built in $WORK and copied. The copy
 # needed the image's size TWICE — 1.2 GB of free disk for a 615 MB
 # artefact — and that is what ran out, three times on this machine.

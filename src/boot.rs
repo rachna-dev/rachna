@@ -257,6 +257,7 @@ pub fn launch_for(
         shares,
         console_log: paths.console_log(),
         api_socket: paths.api_socket(),
+        snapshot_dir: Some(paths.snapshot_dir()),
         // Proxy mode replaces the device: the guest has NO network
         // interface, and reaches the outside only through the host's
         // CONNECT proxy, which enforces the allowlist per connection
@@ -267,6 +268,9 @@ pub fn launch_for(
             network_attachment(policy)
         },
         proxy: *proxy,
+        // vsock in every tier: the agent/shell channels ride it even with no
+        // network device (`crate::vsock` handles the host side).
+        vsock_uds: Some(paths.runtime_dir().join("vsock.sock")),
     }
 }
 

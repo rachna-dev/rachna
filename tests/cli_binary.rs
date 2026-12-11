@@ -39,6 +39,8 @@ fn every_verb_the_parser_accepts_appears_in_the_help() {
         "status",
         "exec",
         "run",
+        "completions",
+        "logs",
     ] {
         assert!(help.contains(verb), "`{verb}` is undocumented:\n{help}");
     }
@@ -58,6 +60,46 @@ fn version_prints_the_version_and_exits_zero() {
     let (stdout, _, code) = rachna(&["--version"]);
     assert_eq!(code, 0);
     assert!(stdout.starts_with("rachna "), "{stdout}");
+}
+
+#[test]
+fn completions_prints_a_script_for_a_known_shell_and_refuses_the_rest() {
+    // The script goes to STDOUT so `source <(rachna completions bash)` works;
+    // an unknown shell is a usage error naming the shells we ship.
+    for shell in ["bash", "zsh", "fish"] {
+        let (stdout, _, code) = rachna(&["completions", shell]);
+        assert_eq!(code, 0, "{shell}");
+        assert!(stdout.contains("rachna"), "{shell}: {stdout}");
+        assert!(stdout.contains("status"), "{shell}: {stdout}");
+    }
+    let (_, stderr, code) = rachna(&["completions", "powershell"]);
+    assert_eq!(code, 64, "stderr: {stderr}");
+    assert!(
+        stderr.contains("bash"),
+        "names the shipped shells: {stderr}"
+    );
+    let (_, stderr, code) = rachna(&["completions"]);
+    assert_eq!(code, 64, "stderr: {stderr}");
+}
+
+#[test]
+fn logs_without_a_boot_refuses_and_says_why() {
+    // HERMETIC, via HOME: the test runs in the repo, which has a rachna.nix,
+    // so this IS a project — but with a fresh HOME nothing has ever booted
+    // there, and the refusal must say that rather than print nothing.
+    let home = std::env::temp_dir().join(format!("rachna-logs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("scratch home");
+    let binary = env!("CARGO_BIN_EXE_rachna");
+    let output = Command::new(binary)
+        .args(["logs"])
+        .env("HOME", &home)
+        .output()
+        .expect("the binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(77), "stderr: {stderr}");
+    assert!(stderr.contains("no console log yet"), "stderr: {stderr}");
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -140,6 +182,51 @@ fn status_reports_rather_than_refusing() {
 }
 
 #[test]
+fn status_all_sweeps_a_stale_record_instead_of_listing_it() {
+    // HERMETIC, via HOME. A record naming only dead pids (pid 0 is never a
+    // user process) is a killed supervisor: `status --all` must DELETE it
+    // and its ephemeral runtime files, not list it — "always clean it".
+    let home = std::env::temp_dir().join(format!("rachna-sweep-bin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let run = home.join(".rachna/projects/dead-aaaa/run");
+    std::fs::create_dir_all(&run).expect("scratch home");
+    std::fs::write(run.join("running"), "rachna-supervisor 0\n").expect("write record");
+    std::fs::write(run.join("api.sock"), b"x").expect("write socket");
+    std::fs::write(run.join("console.log"), b"RACHNA-READY\n").expect("write log");
+
+    let binary = env!("CARGO_BIN_EXE_rachna");
+    let output = Command::new(binary)
+        .args(["status", "--all"])
+        .env("HOME", &home)
+        .output()
+        .expect("the binary runs");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stdout.contains("nothing is running in any project"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stderr.contains("cleaned 1 stale"),
+        "the sweep must say what it cleaned: {stderr}"
+    );
+    assert!(
+        !run.join("running").exists(),
+        "the stale record was removed"
+    );
+    assert!(
+        !run.join("api.sock").exists(),
+        "the ephemeral socket was removed"
+    );
+    assert!(
+        run.join("console.log").exists(),
+        "the console log is evidence and must survive the sweep"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn no_invocation_panics() {
     // Over every verb and several malformed forms: a panic in argument
     // handling is the one failure a user cannot act on.
@@ -157,6 +244,10 @@ fn no_invocation_panics() {
         &["explain"],
         &["allow"],
         &["allow", "fs", "/w", "--read-only", "--read-write"],
+        &["completions", "zsh"],
+        &["completions", "nonesuch"],
+        &["logs"],
+        &["logs", "--bogus"],
         &["xyzzy"],
         &["-"],
         &["--"],
@@ -917,7 +1008,7 @@ fn exec_retries_not_connected_silently_but_reports_it_when_it_never_connects() {
             format!("rachna-supervisor {}\n", std::process::id()),
         )
         .expect("state file");
-        UnixListener::bind(paths.api_socket()).expect("bind api socket")
+        UnixListener::bind(paths.supervisor_socket()).expect("bind supervisor socket")
     };
     let run_exec = |proj: &std::path::Path| -> (String, String, i32) {
         let output = Command::new(binary)

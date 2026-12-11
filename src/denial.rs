@@ -229,6 +229,10 @@ impl Report {
             DenyReason::ToolRoleForbids { tool } => {
                 format!("the `{tool}` tool's own role forbids this")
             }
+            DenyReason::ResolvedAddressDenied { address, .. } => format!(
+                "the name resolves to {address}, a denied range (loopback, link-local/metadata, \
+                 multicast); no grant can fix a name that rebinds there"
+            ),
             other => format!("{other:?}"),
         }
     }

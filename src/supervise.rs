@@ -38,7 +38,6 @@
 use crate::layout::ProjectPaths;
 use core::fmt;
 use std::ffi::OsString;
-#[cfg(target_os = "macos")]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -255,7 +254,6 @@ fn relay_shell(
 /// The request a forward listener sends the supervisor when a host client
 /// connects: which GUEST port to reach, and where to send the resulting
 /// vsock fd (or `None` when the guest refused).
-#[cfg(target_os = "macos")]
 pub type ForwardRequest = (
     u32,
     std::sync::mpsc::Sender<Option<std::os::unix::io::OwnedFd>>,
@@ -272,7 +270,6 @@ pub type ForwardRequest = (
 /// Binding is host-local loopback only: a forwarded port is reachable
 /// from this machine, never from the network, which is the whole point of
 /// the grant being a number and not an interface.
-#[cfg(target_os = "macos")]
 pub fn forward_listener(
     host_port: u16,
     guest_port: u16,
@@ -307,7 +304,6 @@ pub fn forward_listener(
 
 /// Pumps bytes from `from` to `to` until EOF or error. The two directions
 /// of a forwarded connection each run one of these on its own thread.
-#[cfg(target_os = "macos")]
 fn pump_bytes<F, T>(mut from: F, mut to: T)
 where
     F: Read + Send + 'static,
@@ -515,7 +511,20 @@ pub fn is_running_project(paths: &ProjectPaths) -> bool {
 /// Signal 0 semantics: permission to signal, without signalling. A pid we
 /// do not own answers `Ok` too, which is the right answer here — something
 /// is using that pid, so it is not ours to reuse.
+/// The hypervisor's pid in a running record, if the record has one.
+///
+/// Cross-platform on purpose: the Linux hold loop uses it to notice a dead
+/// CH (a zombie supervisor), and the macOS gate compiles it too — which is
+/// what lets a Linux-only call site stay type-checked on a Mac.
 #[must_use]
+pub fn hypervisor_pid(running: &Running) -> Option<u32> {
+    running
+        .processes
+        .iter()
+        .find(|process| process.role == Role::Hypervisor)
+        .map(|process| process.pid)
+}
+
 pub fn is_running(pid: u32) -> bool {
     let Ok(raw) = i32::try_from(pid) else {
         return false;
@@ -970,6 +979,16 @@ pub fn start(plan: &StartPlan, runtime_dir: &Path) -> Result<(Running, Children)
     let mut running = Running::nothing();
     let mut children = Children::default();
     for step in &plan.steps {
+        // stderr goes to a per-role log in the runtime dir, NOT /dev/null:
+        // a hypervisor that fails arg validation prints only there, and a
+        // supervisor that swallows it turns every boot failure into a silent
+        // 180s timeout (measured on the minipc, Linux boot debugging).
+        let stderr_log = runtime_dir.join(format!("{}.err.log", step.role));
+        let stderr = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&stderr_log)
+            .map(std::process::Stdio::from);
         let spawned = std::process::Command::new(&step.program)
             .args(&step.args)
             // Inherit nothing: a daemon holding the terminal would make
@@ -977,7 +996,15 @@ pub fn start(plan: &StartPlan, runtime_dir: &Path) -> Result<(Running, Children)
             // the serial log (`05` §4.3) rather than stdout.
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(match stderr {
+                Ok(stdio) => stdio,
+                // If the log cannot be opened, fall back to null rather than
+                // fail the spawn — but say so on stderr of the supervisor.
+                Err(error) => {
+                    eprintln!("rachna: cannot open {}: {error}", stderr_log.display());
+                    std::process::Stdio::null()
+                }
+            })
             .spawn();
 
         let child = match spawned {
@@ -1133,6 +1160,37 @@ mod tests {
     }
 
     // ---- the ordering 16 §5.2 measured --------------------------------
+
+    #[test]
+    fn child_stderr_lands_in_a_per_role_log_not_dev_null() {
+        // Measured on the minipc: stderr was Stdio::null(), so a CH arg
+        // error was invisible and every boot failure looked like a bare 180s
+        // timeout. The log file must exist and carry the child's stderr.
+        let runtime =
+            std::env::temp_dir().join(format!("rachna-supervise-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&runtime);
+        let plan = StartPlan {
+            steps: vec![Step {
+                role: Role::Hypervisor,
+                program: "/bin/sh".to_owned(),
+                args: args(&["-c", "echo hypervisor-boom >&2; exit 0"]),
+                then_await: None,
+            }],
+        };
+        let (running, mut children) = start(&plan, &runtime).expect("start");
+        // Give the child a moment to write and exit.
+        for _ in 0..40 {
+            if !is_running(running.processes.first().map(|s| s.pid).unwrap_or(0)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let log = std::fs::read_to_string(runtime.join(format!("{}.err.log", Role::Hypervisor)))
+            .expect("the err log must exist");
+        assert!(log.contains("hypervisor-boom"), "{log}");
+        let _ = stop_with(&running, &mut children);
+        let _ = std::fs::remove_dir_all(&runtime);
+    }
 
     #[test]
     fn no_role_token_contains_a_space_so_every_state_file_round_trips() {
@@ -1296,6 +1354,34 @@ mod tests {
         };
         let text = running.to_text();
         assert_eq!(Running::from_text(&text).expect("round trips"), running);
+    }
+
+    #[test]
+    fn hypervisor_pid_finds_the_hypervisor_and_only_it() {
+        let running = Running {
+            processes: vec![
+                Supervised {
+                    role: Role::Virtiofsd,
+                    pid: 4242,
+                },
+                Supervised {
+                    role: Role::Hypervisor,
+                    pid: 4243,
+                },
+            ],
+            transient: Vec::new(),
+        };
+        assert_eq!(hypervisor_pid(&running), Some(4243));
+        // macOS records the supervisor, not a hypervisor process: no pid.
+        let macos = Running {
+            processes: vec![Supervised {
+                role: Role::Supervisor,
+                pid: 4244,
+            }],
+            transient: Vec::new(),
+        };
+        assert_eq!(hypervisor_pid(&macos), None);
+        assert_eq!(hypervisor_pid(&Running::nothing()), None);
     }
 
     #[test]

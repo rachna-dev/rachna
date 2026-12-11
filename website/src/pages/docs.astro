@@ -1,0 +1,119 @@
+---
+import Base from "../layouts/Base.astro";
+const base = import.meta.env.BASE_URL;
+---
+
+<Base title="rachna — docs" description="Install, commands, the rachna.nix reference, and exactly what works today.">
+  <section class="wrap docs">
+    <h2><span class="kicker">Docs</span>Everything <code>rachna --help</code> says, and what works today</h2>
+
+    <h3>Install</h3>
+    <pre><code>brew tap rachna-dev/rachna &amp;&amp; brew install rachna
+<span style="color:#9aa3b8"># or, without Homebrew (no password needed):</span>
+curl -fsSL https://raw.githubusercontent.com/rachna-dev/rachna/main/ci/install.sh | sh</code></pre>
+    <p>
+      The installer fetches the binary and the guest image for your machine and
+      verifies both against published checksums. Pin a version with
+      <code>RACHNA_VERSION=v0.1.0</code>. Building from source needs nix with
+      flakes: <code>devenv shell -- build</code> (macOS also signs the binary for
+      Virtualization.framework), then <code>bash ci/build-guest.sh</code>.
+    </p>
+
+    <h3>Commands</h3>
+    <table>
+      <tr><th>Command</th><th>What it does</th></tr>
+      <tr><td><code>rachna init [--template &lt;name&gt;]</code></td><td>Write a starter <code>rachna.nix</code> (<code>tier = "allowlist"</code> with just the nix cache, enforced rootlessly). <code>--template minimal | node-postgres | devenv</code> copies a bundled example into the current directory.</td></tr>
+      <tr><td><code>rachna start</code></td><td>Print the grants every time, boot the VM if not already running, and at a terminal drop you into the guest shell. At a terminal the gate waits for <code>a</code>; with no TTY (CI) it accepts automatically after printing the summary — there is deliberately no flag that skips the keypress interactively.</td></tr>
+      <tr><td><code>rachna stop</code></td><td>Graceful shutdown (the guest unmounts and syncs), then discard state.</td></tr>
+      <tr><td><code>rachna suspend [name]</code> / <code>rachna resume [name]</code></td><td>Park the VM to disk and bring it back — 1.3s/0.8s measured on macOS (VZ), 44ms snapshot / ~150ms restore measured on Linux (Cloud Hypervisor API, <code>shared=on</code>). Costs no vCPU while parked.</td></tr>
+      <tr><td><code>rachna snapshots</code></td><td>What is parked and which snapshots can be resumed.</td></tr>
+      <tr><td><code>rachna status [--all]</code></td><td>What is running here and what it is allowed. <code>--all</code> lists every project with a live VM, with pid and source directory.</td></tr>
+      <tr><td><code>rachna exec &lt;cmd&gt;</code></td><td>Run a command in the <em>running</em> VM; stdout/stderr stream to your terminal, the exit code propagates. Refuses with exit 77 when nothing is running.</td></tr>
+      <tr><td><code>rachna run &lt;name&gt;</code></td><td>Run a declared <code>entrypoints.&lt;name&gt;</code> in the running VM.</td></tr>
+      <tr><td><code>rachna completions &lt;shell&gt;</code></td><td>Print a completion script for <code>bash</code>, <code>zsh</code> or <code>fish</code> — e.g. <code>source &lt;(rachna completions bash)</code>.</td></tr>
+      <tr><td><code>rachna logs [-f]</code></td><td>Print the guest's serial console log (the file <code>start</code> prints); <code>-f</code> follows it like <code>tail -f</code>. Before the first boot it refuses (exit 77) with <code>no console log yet — has this project booted?</code></td></tr>
+    </table>
+
+    <h3>Tool shims (editor integration)</h3>
+    <pre><code>ln -s ~/.local/bin/rachna ~/.rachna/bin/rust-analyzer
+<span style="color:#9aa3b8"># your editor runs `rust-analyzer …` on the host; it executes INSIDE the VM</span></code></pre>
+    <p>
+      Only tools declared in <code>tools</code> are proxied; the refusal names the
+      exact grant that would allow it. Arguments pass verbatim.
+    </p>
+
+    <h3><code>rachna.nix</code> reference</h3>
+    <pre><code>{`{
+  environment.packages  = [ "nodejs_22" "postgresql_16" ];  # any nixpkgs name
+  environment.variables = { NODE_ENV = "development"; };
+  services.postgres     = { enable = true; port = 5432; };
+  entrypoints           = { dev = "npm run dev"; };
+
+  tier = "allowlist";                        # open | internet | allowlist | none
+  profile = "development";                   # sealed | development | online
+  network.allow = [ "registry.npmjs.org:443" ];
+  ports         = [ { guest = 3000; host = 3000; } ];
+  tools         = [ { kind = "lsp"; name = "rust-analyzer"; network = false; } ];
+  resources     = { cpus = 4; memory = "2GB"; disk = "500MB"; processes = 512; };
+  filesystem.mounts = [ { source = "~/.config/git"; target = "~/.config/git"; access = "read-only"; } ];
+}`}</code></pre>
+    <ul>
+      <li>The project directory is mounted automatically at <code>/workspace</code>, read-write; <code>rachna.nix</code> itself is excluded from the mount.</li>
+      <li>Every field is optional; an empty <code>rachna.nix</code> is valid.</li>
+      <li>Deleting a line makes the environment <strong>stricter</strong>, never looser; an empty allowlist denies all network.</li>
+      <li>There are no commands that edit permissions — <code>rachna.nix</code> is the only authority. Edits while running are detected by <code>status</code> and never auto-applied.</li>
+      <li>Mounts must be <strong>directories</strong>, not files; <code>~/.gitconfig</code> is refused rather than widened to <code>~</code>.</li>
+    </ul>
+
+    <h3>Network enforcement, rootless</h3>
+    <p>
+      <code>tier = "none"</code> attaches no network device at all. For
+      <code>allowlist</code>, the guest also gets no NIC: its only route out is a
+      loopback CONNECT proxy inside the guest, bridged over vsock to a host-side
+      proxy (backed by <a href="https://github.com/paradigmxyz/iron-proxy">iron-proxy</a>)
+      that answers every <code>CONNECT host:port</code> through the one policy
+      engine. Only HTTPS CONNECT is proxied; plain HTTP gets a 405. The resolved
+      IP is checked against denied ranges (loopback, link-local, the cloud
+      metadata address) <em>before</em> dialling, so DNS rebinding onto
+      <code>169.254.169.254</code> is refused, not dialled. Verified live:
+      allowlisted <code>CONNECT cache.nixos.org:443</code> → <code>200</code>,
+      anything else → <code>403</code>.
+    </p>
+
+    <h3>Scenarios</h3>
+    <table>
+      <tr><th>Scenario</th><th>Behavior</th></tr>
+      <tr><td><code>start</code>, nothing running, at a terminal</td><td>gate → <code>a</code> → boot → you are in the guest shell</td></tr>
+      <tr><td><code>start</code>, nothing running, in CI</td><td>prints the summary, auto-accepts (announced), boots, returns at the ready marker</td></tr>
+      <tr><td><code>start</code>, VM already running</td><td>attaches another shell to the same VM</td></tr>
+      <tr><td><code>exit</code> in the guest shell</td><td>back on the host; the VM keeps running</td></tr>
+      <tr><td>close the terminal that started it</td><td>SIGHUP → graceful shutdown</td></tr>
+      <tr><td><code>exec</code>/<code>run</code>, nothing running</td><td><code>nothing is running here — rachna start first</code> (exit 77)</td></tr>
+      <tr><td><code>rachna.nix</code> edited while running</td><td>shown by <code>status</code> as changed; restart to apply; a widening change re-asks the gate</td></tr>
+    </table>
+
+    <h3>Where things live</h3>
+    <pre><code>{`~/.rachna/
+├── guests/26.11-3181085-&lt;arch&gt;/     the guest image — shared by all projects
+└── projects/todo-api-ae1b5d9d/
+    ├── rachna.db                  approvals + audit trail
+    ├── disks/root.img, state.img  this project's own disks
+    ├── snapshots/&lt;name&gt;.vzvmsave
+    └── run/                       console, sockets, pids — dies with the VM`}</code></pre>
+    <p>Deleting <code>~/.rachna/</code> removes every trace.</p>
+
+    <h3>Not built yet</h3>
+    <ul>
+      <li>The <strong>secret-substitution proxy</strong> — <code>secrets = […]</code> gives the guest a placeholder today; injecting the real value on the way out is not built.</li>
+      <li>The <strong>NixOS-style module</strong> — configs are flat (<code>tier = …</code>) until <code>isolation = &#123; … &#125;</code> lands.</li>
+      <li>A <strong>Developer ID–notarized</strong> macOS release.</li>
+      <li><strong>aarch64 Linux</strong> on real ARM hardware; <strong>Windows</strong>.</li>
+      <li><strong>License</strong>: not yet chosen.</li>
+    </ul>
+
+    <p class="sub">
+      The design docs with every measurement behind these claims are in
+      <a href="https://github.com/rachna-dev/rachna/tree/main/design-docs">the repo</a>.
+    </p>
+  </section>
+</Base>

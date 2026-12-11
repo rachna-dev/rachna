@@ -1,0 +1,437 @@
+//! iron-proxy as the proxy-mode enforcement data path.
+//!
+//! In proxy mode the guest has no network device; its only route out is the
+//! host-side vsock listener, which relays each connection to an iron-proxy
+//! process that enforces the allowlist per `CONNECT` (plus the resolved-IP
+//! deny, MCP tool filtering and audit that iron-proxy ships).
+//!
+//! **Policy ownership does not move.** `rachna.nix` stays the single
+//! authority: this module only *renders* its network grants into iron-proxy
+//! YAML ([`render_config`]) and launches the binary. The guest never sees the
+//! generated file — it is written under the host temp dir, outside the
+//! workspace mount (`exclusion.rs`), same rule as `rachna.nix` itself. If the
+//! binary is missing, proxy mode refuses to start: a backend that cannot
+//! enforce what the policy asks for must not silently downgrade
+//! (`01-ARCHITECTURE.md` §3b).
+//!
+//! iron-proxy's allowlist matches **hosts, not ports**, so a grant naming a
+//! non-443 port is a capability gap: [`render_config`] refuses it loudly
+//! rather than widening the grant to every port.
+
+use crate::decide::Policy;
+use crate::grant::Grant;
+use crate::policy::Tier;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Environment variable that names the iron-proxy binary explicitly.
+pub const ENV_BIN: &str = "RACHNA_IRON_PROXY_BIN";
+
+/// CIDRs iron-proxy must never dial upstream, mirroring
+/// [`crate::proxy::is_denied_address`] (loopback, unspecified, link-local —
+/// which covers the cloud metadata endpoints — broadcast/multicast, and the
+/// IPv6 IMDS address). iron-proxy applies IMDS+loopback defaults when the key
+/// is omitted; we always emit the list explicitly so the rendered config is
+/// self-describing and matches our own guard exactly.
+pub const DENY_CIDRS: &[&str] = &[
+    "0.0.0.0/8",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "224.0.0.0/4",
+    "255.255.255.255/32",
+    "::1/128",
+    "fe80::/10",
+    "ff00::/8",
+    "fd00:ec2::254/128",
+];
+
+/// Extra denied ranges for `tier = "internet"`: the public-internet tier
+/// excludes the host's private networks (`DenyReason::AddressOutsideTier`).
+const INTERNET_EXTRA_DENY: &[&str] = &[
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+];
+
+/// Why a policy cannot be rendered into iron-proxy config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderError {
+    /// A network grant names a port iron-proxy's host-only allowlist cannot
+    /// express. Refused loudly instead of widening the grant to all ports.
+    UnsupportedGrantPort { host: String, port: u16 },
+}
+
+impl std::fmt::Display for RenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedGrantPort { host, port } => write!(
+                f,
+                "network grant {host}:{port}: iron-proxy's allowlist matches hosts, not ports; \
+                 only :443 can be enforced in proxy mode"
+            ),
+        }
+    }
+}
+
+/// Quotes a string as a YAML double-quoted scalar.
+fn yaml_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Renders the policy into an iron-proxy YAML config.
+///
+/// Pure: no I/O, no clock, so the whole mapping is unit-testable. `rachna.nix`
+/// remains the authority; this is a projection of its network axis.
+pub fn render_config(
+    policy: &Policy,
+    http_listen: SocketAddr,
+    https_listen: SocketAddr,
+    tunnel_listen: SocketAddr,
+) -> Result<String, RenderError> {
+    let mut domains: Vec<&str> = Vec::new();
+    let allow_all = matches!(policy.tier, Tier::Internet | Tier::Open);
+    if matches!(policy.tier, Tier::Allowlist | Tier::None) {
+        for grant in &policy.grants {
+            if let Grant::Network { endpoint } = grant {
+                // CONNECT-only enforcement is HTTPS; a non-443 grant cannot
+                // be expressed host-only, so refuse rather than widen.
+                if endpoint.port() != 443 {
+                    return Err(RenderError::UnsupportedGrantPort {
+                        host: endpoint.host().to_owned(),
+                        port: endpoint.port(),
+                    });
+                }
+                domains.push(endpoint.host());
+            }
+        }
+    }
+    let deny: Vec<&str> = match policy.tier {
+        // `open` means everything, including the local network — so the
+        // deny list is explicitly empty (iron-proxy's IMDS/loopback defaults
+        // are overridden on purpose; the tier chose them).
+        Tier::Open => Vec::new(),
+        Tier::Internet => DENY_CIDRS
+            .iter()
+            .chain(INTERNET_EXTRA_DENY)
+            .copied()
+            .collect(),
+        Tier::Allowlist | Tier::None => DENY_CIDRS.to_vec(),
+    };
+
+    let mut out = String::from(
+        "# Generated by rachna from rachna.nix — do not edit; rachna.nix is the authority.\n\
+         # Written outside the workspace mount; the guest must never see it.\n\
+         dns:\n  enabled: false\nproxy:\n",
+    );
+    out.push_str(&format!(
+        "  http_listen: {}\n  https_listen: {}\n  tunnel_listen: {}\n",
+        yaml_str(&http_listen.to_string()),
+        yaml_str(&https_listen.to_string()),
+        yaml_str(&tunnel_listen.to_string())
+    ));
+    if deny.is_empty() {
+        out.push_str("  upstream_deny_cidrs: []\n");
+    } else {
+        out.push_str("  upstream_deny_cidrs:\n");
+        for cidr in &deny {
+            out.push_str(&format!("    - {}\n", yaml_str(cidr)));
+        }
+    }
+    // sni-only: CONNECT tunnels are checked against the allowlist by host and
+    // then passed through; no CA needs to exist on the guest.
+    out.push_str("tls:\n  mode: \"sni-only\"\ntransforms:\n  - name: \"allowlist\"\n    config:\n");
+    if allow_all {
+        out.push_str("      cidrs:\n        - \"0.0.0.0/0\"\n        - \"::/0\"\n");
+    } else {
+        out.push_str("      domains:\n");
+        if domains.is_empty() {
+            // `tier = "none"`: default-deny with an empty allowlist.
+            out.push_str("        []\n");
+        } else {
+            for domain in &domains {
+                out.push_str(&format!("        - {}\n", yaml_str(domain)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Locates the iron-proxy binary: `$RACHNA_IRON_PROXY_BIN`, else `iron-proxy`
+/// on `PATH`. Both are checked for existence — a configured-but-absent path
+/// must read as "no binary" so the gate refuses, not as "present" so the
+/// spawn fails later with a vaguer error.
+#[must_use]
+pub fn binary_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os(ENV_BIN) {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join("iron-proxy"))
+            .find(|p| p.is_file())
+    })
+}
+
+/// A free loopback port for iron-proxy to listen on.
+///
+/// Bind-then-drop races another process taking the port; acceptable at
+/// startup because a failed bind in iron-proxy is a loud error, not a silent
+/// downgrade.
+pub fn free_local_port() -> std::io::Result<SocketAddr> {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let addr = listener.local_addr()?;
+    drop(listener);
+    Ok(addr)
+}
+
+/// Spawns iron-proxy with a rendered config file.
+pub fn spawn(binary: &Path, config: &Path) -> std::io::Result<std::process::Child> {
+    std::process::Command::new(binary)
+        .arg("--config")
+        .arg(config)
+        .spawn()
+}
+
+/// Why the gateway could not be started.
+#[derive(Debug)]
+pub enum GatewayError {
+    /// No iron-proxy binary found — a missing capability, so callers must
+    /// refuse to start rather than fall back to a weaker enforcement path.
+    NoBinary,
+    /// The policy cannot be expressed in iron-proxy config.
+    Render(RenderError),
+    /// No free port, config write, or process spawn failed.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for GatewayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoBinary => write!(
+                f,
+                "the iron-proxy binary was not found (set {ENV_BIN} or put iron-proxy on PATH)"
+            ),
+            Self::Render(e) => write!(f, "cannot render policy for iron-proxy: {e}"),
+            Self::Io(e) => write!(f, "cannot start iron-proxy: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for GatewayError {}
+
+/// Renders the policy, writes the config outside the workspace mount, spawns
+/// iron-proxy, and returns the running gateway.
+///
+/// This is the one entry point both backends' proxy-mode listeners use, so
+/// the "render → write → spawn → relay" sequence cannot diverge between
+/// platforms.
+pub fn spawn_gateway(policy: &Policy) -> Result<std::sync::Arc<Gateway>, GatewayError> {
+    let binary = binary_path().ok_or(GatewayError::NoBinary)?;
+    let http = free_local_port().map_err(GatewayError::Io)?;
+    let https = free_local_port().map_err(GatewayError::Io)?;
+    let tunnel = free_local_port().map_err(GatewayError::Io)?;
+    let yaml = render_config(policy, http, https, tunnel).map_err(GatewayError::Render)?;
+    // Outside the workspace mount: the guest must never see the policy.
+    let config_path =
+        std::env::temp_dir().join(format!("rachna-iron-proxy-{}.yaml", std::process::id()));
+    std::fs::write(&config_path, yaml).map_err(GatewayError::Io)?;
+    let child = spawn(&binary, &config_path).map_err(GatewayError::Io)?;
+    // Relay to the dedicated CONNECT listener (`proxy.tunnel_listen`), not
+    // the http/https ports. Measured on the minipc: relaying the guest's
+    // `CONNECT host:443` to the plain-HTTP port forwarded the CONNECT line
+    // itself upstream (the origin answered 400), and to the sni-only https
+    // port got 400 as well — only `tunnel_listen` runs the CONNECT
+    // handshake and the allowlist check.
+    Ok(std::sync::Arc::new(Gateway::new(child, tunnel)))
+}
+
+/// A running iron-proxy gateway: the child process plus the forward-proxy
+/// address the vsock listener relays to. Killed when the last reference drops.
+pub struct Gateway {
+    child: Mutex<std::process::Child>,
+    addr: SocketAddr,
+}
+
+impl Gateway {
+    #[must_use]
+    pub fn new(child: std::process::Child, addr: SocketAddr) -> Self {
+        Self {
+            child: Mutex::new(child),
+            addr,
+        }
+    }
+
+    /// The address guest connections are relayed to.
+    #[must_use]
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+impl std::fmt::Debug for Gateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The Child has no Debug; the addr is the useful part anyway.
+        f.debug_struct("Gateway").field("addr", &self.addr).finish()
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decide::Capabilities;
+    use crate::grant::Endpoint;
+    use crate::policy::Profile;
+    use crate::resources::Resources;
+
+    fn policy(tier: Tier, hosts: &[&str]) -> Policy {
+        Policy {
+            tier,
+            profile: Profile::Development,
+            grants: hosts
+                .iter()
+                .map(|h| Grant::Network {
+                    endpoint: Endpoint::new(*h, 443).expect("endpoint"),
+                })
+                .collect(),
+            resources: Resources::default(),
+            capabilities: Capabilities::all(),
+        }
+    }
+
+    fn listen() -> (SocketAddr, SocketAddr, SocketAddr) {
+        (
+            SocketAddr::from(([127, 0, 0, 1], 18080)),
+            SocketAddr::from(([127, 0, 0, 1], 18443)),
+            SocketAddr::from(([127, 0, 0, 1], 18808)),
+        )
+    }
+
+    #[test]
+    fn allowlist_tier_renders_grant_domains_and_deny_cidrs() {
+        let (http, https, tunnel) = listen();
+        let yaml = render_config(
+            &policy(Tier::Allowlist, &["cache.nixos.org", "*.github.com"]),
+            http,
+            https,
+            tunnel,
+        )
+        .expect("render");
+        assert!(yaml.contains("- \"cache.nixos.org\""), "{yaml}");
+        assert!(yaml.contains("- \"*.github.com\""), "{yaml}");
+        assert!(yaml.contains("- \"169.254.0.0/16\""), "{yaml}");
+        assert!(yaml.contains("- \"127.0.0.0/8\""), "{yaml}");
+        assert!(yaml.contains("- \"fd00:ec2::254/128\""), "{yaml}");
+        assert!(yaml.contains("http_listen: \"127.0.0.1:18080\""), "{yaml}");
+        assert!(
+            yaml.contains("tunnel_listen: \"127.0.0.1:18808\""),
+            "{yaml}"
+        );
+        assert!(yaml.contains("mode: \"sni-only\""), "{yaml}");
+        assert!(yaml.contains("enabled: false"), "{yaml}");
+        // No allow-all: an allowlist tier must not widen.
+        assert!(!yaml.contains("0.0.0.0/0"), "{yaml}");
+    }
+
+    #[test]
+    fn internet_tier_allows_all_but_denies_private_and_metadata() {
+        let (http, https, tunnel) = listen();
+        let yaml =
+            render_config(&policy(Tier::Internet, &[]), http, https, tunnel).expect("render");
+        assert!(yaml.contains("- \"0.0.0.0/0\""), "{yaml}");
+        assert!(yaml.contains("- \"10.0.0.0/8\""), "{yaml}");
+        assert!(yaml.contains("- \"192.168.0.0/16\""), "{yaml}");
+        assert!(yaml.contains("- \"169.254.0.0/16\""), "{yaml}");
+    }
+
+    #[test]
+    fn open_tier_disables_the_deny_list_on_purpose() {
+        let (http, https, tunnel) = listen();
+        let yaml = render_config(&policy(Tier::Open, &[]), http, https, tunnel).expect("render");
+        assert!(yaml.contains("upstream_deny_cidrs: []"), "{yaml}");
+        assert!(yaml.contains("- \"0.0.0.0/0\""), "{yaml}");
+    }
+
+    #[test]
+    fn none_tier_renders_an_empty_allowlist_so_everything_is_denied() {
+        let (http, https, tunnel) = listen();
+        let yaml = render_config(&policy(Tier::None, &[]), http, https, tunnel).expect("render");
+        assert!(yaml.contains("domains:\n        []"), "{yaml}");
+        assert!(!yaml.contains("0.0.0.0/0"), "{yaml}");
+    }
+
+    #[test]
+    fn a_non_443_grant_is_refused_not_widened() {
+        // iron-proxy matches hosts, not ports: rendering `host:8080` as a
+        // host rule would silently allow every port. Must error instead.
+        let mut p = policy(Tier::Allowlist, &["cache.nixos.org"]);
+        p.grants.push(Grant::Network {
+            endpoint: Endpoint::new("git.internal", 8080).expect("endpoint"),
+        });
+        let (http, https, tunnel) = listen();
+        let err = render_config(&p, http, https, tunnel).expect_err("must refuse non-443");
+        assert_eq!(
+            err,
+            RenderError::UnsupportedGrantPort {
+                host: "git.internal".to_owned(),
+                port: 8080
+            }
+        );
+    }
+
+    #[test]
+    fn yaml_quoting_escapes_specials() {
+        assert_eq!(yaml_str("plain.example"), "\"plain.example\"");
+        assert_eq!(yaml_str("we\"ird\\host"), "\"we\\\"ird\\\\host\"");
+    }
+
+    #[test]
+    fn spawn_gateway_relays_to_the_tunnel_listener_not_the_http_ports() {
+        // Measured on the minipc: relaying the guest bridge's
+        // `CONNECT host:443` to the plain-HTTP port forwarded the CONNECT
+        // line itself upstream (the origin answered 400), and to the
+        // sni-only https port it also answered 400 — only
+        // `proxy.tunnel_listen` runs the CONNECT handshake plus the
+        // allowlist check.
+        let dir = std::env::temp_dir().join(format!("rachna-ip-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let fake = dir.join("fake-iron-proxy");
+        std::fs::write(&fake, "#!/bin/sh\nexec sleep 30\n").expect("write fake");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        std::env::set_var(ENV_BIN, &fake);
+        let gateway = spawn_gateway(&policy(Tier::Allowlist, &["example.com"]))
+            .expect("gateway spawns against the fake binary");
+        let config = std::fs::read_to_string(
+            std::env::temp_dir().join(format!("rachna-iron-proxy-{}.yaml", std::process::id())),
+        )
+        .expect("config was written");
+        let tunnel = config
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("tunnel_listen: "))
+            .expect("tunnel_listen in config");
+        let tunnel: SocketAddr = tunnel.trim_matches('"').parse().expect("addr");
+        assert_eq!(
+            gateway.addr(),
+            tunnel,
+            "relay target must be the CONNECT listener"
+        );
+        drop(gateway); // kills the fake child
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

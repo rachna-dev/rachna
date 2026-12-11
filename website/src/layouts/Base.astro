@@ -1,0 +1,53 @@
+---
+import "../styles/global.css";
+
+interface Props {
+  title: string;
+  description?: string;
+}
+
+const { title, description = "One isolated Linux VM per project. Deny-by-default access to your host, declared in a single rachna.nix." } = Astro.props;
+const base = import.meta.env.BASE_URL;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content={description} />
+    <meta name="generator" content={Astro.generator} />
+    <title>{title}</title>
+    <link rel="icon" href={`${base}favicon.svg`} type="image/svg+xml" />
+  </head>
+  <body>
+    <nav>
+      <div class="wrap">
+        <a class="brand" href={`${base}`}>
+          <span class="dot"></span> rachna
+        </a>
+        <div class="links">
+          <a href={`${base}#how`}>How it works</a>
+          <a href={`${base}examples/`}>Examples</a>
+          <a href={`${base}docs/`}>Docs</a>
+          <a href={`${base}design/`}>Design</a>
+          <a href="https://github.com/rachna-dev/rachna">GitHub</a>
+        </div>
+      </div>
+    </nav>
+    <main>
+      <slot />
+    </main>
+    <footer>
+      <div class="wrap">
+        <span>rachna — one isolated Linux VM per project. Deny-by-default.</span>
+        <span>
+          <a href="https://github.com/rachna-dev/rachna">Source</a> ·
+          <a href={`${base}docs/`}>Docs</a>
+          <a href={`${base}design/`}>Design</a> ·
+          <a href={`${base}examples/`}>Examples</a>
+        </span>
+      </div>
+    </footer>
+  </body>
+</html>

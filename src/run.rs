@@ -89,6 +89,27 @@ impl Context {
     }
 }
 
+/// The project's serial console log, for `rachna logs`.
+///
+/// The console is a file, not a pty (`layout.rs`; `05` §4.3 measured a pty
+/// adds nothing), and it is the only honest evidence a boot happened —
+/// `start` prints its path. Bytes are lossy-decoded rather than refused:
+/// a console with a stray non-UTF-8 byte is still a log, not an error.
+///
+/// `Err` distinguishes "never booted" from "cannot read", because the
+/// user's next step differs: boot it, versus fix the permissions.
+pub fn read_console_log(context: &Context) -> Result<String, String> {
+    let path = context.paths().console_log();
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "no console log yet at {} — has this project booted?",
+            path.display()
+        )),
+        Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+    }
+}
+
 /// How far `start` got, and why it stopped.
 ///
 /// A sum type rather than `Result<(), Error>` because **two of the outcomes
@@ -261,17 +282,29 @@ pub fn check(
         .filter(|grant| matches!(grant, crate::grant::Grant::Port { .. }))
         .count();
     // PROXY MODE: an allowlist does not need a tap device. When the host
-    // cannot create one (a stock macOS: /dev/bpf is root-only), the policy
-    // is enforced instead by a host-side CONNECT proxy the guest reaches
-    // over vsock with no network device at all (`crate::proxy`) — rootless.
-    // The refusal below stays for the broker path, which DOES need the
-    // device; proxy mode bypasses it because there is no device to check.
-    let proxy_mode = cfg!(target_os = "macos")
-        && policy.tier.permits_any_network()
-        && !tap_capability.can_create_tap();
+    // cannot create one (a stock macOS: /dev/bpf is root-only; a Linux host
+    // until the rachna-netd helper lands), the policy is enforced instead by
+    // a host-side CONNECT proxy the guest reaches over vsock with no network
+    // device at all (`crate::proxy`) — rootless. The refusal below stays for
+    // the broker path, which DOES need the device; proxy mode bypasses it
+    // because there is no device to check.
+    let proxy_mode = policy.tier.permits_any_network() && !tap_capability.can_create_tap();
     if !proxy_mode {
         tap::check(policy.tier, forwarded_ports, tap_capability)
             .map_err(StartError::Unenforceable)?;
+    } else if crate::ironproxy::binary_path().is_none() {
+        // Proxy mode enforces through iron-proxy; without the binary there
+        // is no proxy, and refusing beats starting unenforced (`00` §3.7).
+        return Err(StartError::Unenforceable(tap::Unenforceable {
+            wanted: tap::Wanted::NetworkAllowlist,
+            capability: tap::Capability::Unknown {
+                why: format!(
+                    "proxy mode needs the iron-proxy binary on PATH or at \
+                     ${} (not found)",
+                    crate::ironproxy::ENV_BIN
+                ),
+            },
+        }));
     } else if policy.grants.iter().any(|grant| {
         matches!(grant, crate::grant::Grant::Port { guest, .. } if *guest == crate::proxy::GUEST_PROXY_PORT)
     }) {
@@ -471,7 +504,40 @@ pub fn accept(context: &Context, policy: &Policy, now_millis: i64) -> Result<(),
         })
 }
 
-/// Deletes a running-record naming no live process.
+/// Files in the runtime dir that SURVIVE a dead supervisor's cleanup: the
+/// evidence, not the state. `rachna logs` reads `console.log`, and
+/// `supervisor.log` is where "could not suspend" verdicts land — neither is
+/// what makes a dead project look running, so deleting them would destroy
+/// the only post-mortem.
+const EVIDENCE_IN_RUNTIME: &[&str] = &["console.log", "supervisor.log"];
+
+/// Removes everything a dead supervisor leaves behind: the running record
+/// and every ephemeral file in the runtime dir (sockets, pids, request and
+/// ready markers), keeping only the evidence logs.
+///
+/// Only called when a record EXISTS and names no live process — never for
+/// a project that is mid-boot, where the runtime dir has sockets but no
+/// record yet and a sweep must not touch them.
+pub fn clean_dead_project(paths: &ProjectPaths) {
+    let runtime = paths.runtime_dir();
+    if let Ok(entries) = std::fs::read_dir(&runtime) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if EVIDENCE_IN_RUNTIME.contains(&name.to_string_lossy().as_ref()) {
+                continue;
+            }
+            if entry.path().is_dir() {
+                let _ = std::fs::remove_dir_all(entry.path());
+            } else {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_file(supervise::state_file(paths));
+}
+
+/// Deletes a running-record naming no live process, plus the runtime dir's
+/// ephemeral files (see [`clean_dead_project`]).
 ///
 /// Separate from [`already_running`] because that is a query and this is a
 /// write — folding them together made a polling loop destroy the record it
@@ -493,8 +559,49 @@ pub fn clear_stale_record(context: &Context) {
         Err(_) => false,
     };
     if stale {
-        let _ = std::fs::remove_file(&file);
+        clean_dead_project(&context.paths());
     }
+}
+
+/// Cleans every project under this rachna root whose record names no live
+/// process, returning how many were cleaned so `status --all` can say so.
+///
+/// This is a WRITE, so it is deliberately not folded into [`all_running`]:
+/// `stop` polls [`already_running`] in a loop and must not have the record
+/// it is about to signal deleted as a side effect of reading. A corrupt
+/// record counts as stale — it was written by a process that died mid-write
+/// or mid-boot, and a live supervisor's record is written in one small
+/// write before "started" prints.
+pub fn sweep_stale(rachna_root: &std::path::Path) -> usize {
+    let mut cleaned = 0;
+    let Ok(entries) = std::fs::read_dir(crate::layout::projects_dir(rachna_root)) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let Ok(id) = ProjectId::new(entry.file_name().to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let paths = ProjectPaths::new(rachna_root, &id);
+        let Ok(text) = std::fs::read_to_string(supervise::state_file(&paths)) else {
+            // No record: either never started or mid-boot. Leave it alone.
+            continue;
+        };
+        let stale = match Running::from_text(&text) {
+            Ok(recorded) => {
+                !recorded.processes.is_empty()
+                    && !recorded
+                        .processes
+                        .iter()
+                        .any(|p| supervise::is_running(p.pid))
+            }
+            Err(_) => true,
+        };
+        if stale {
+            clean_dead_project(&paths);
+            cleaned += 1;
+        }
+    }
+    cleaned
 }
 
 /// Whether this project has approved anything on this machine before.
@@ -953,6 +1060,29 @@ mod tests {
         Grant::Port { guest, host }
     }
 
+    #[test]
+    fn read_console_log_distinguishes_never_booted_from_contents() {
+        let context = context("logs");
+        let err = read_console_log(&context).expect_err("nothing has booted");
+        assert!(err.contains("no console log yet"), "{err}");
+        assert!(err.contains("has this project booted?"), "{err}");
+
+        let path = context.paths().console_log();
+        std::fs::create_dir_all(path.parent().expect("a runtime dir")).expect("mkdir");
+        std::fs::write(&path, b"RACHNA-BOOT-OK\n").expect("write");
+        assert_eq!(
+            read_console_log(&context).expect("reads"),
+            "RACHNA-BOOT-OK\n"
+        );
+
+        // A stray non-UTF-8 byte in the console is still a log, not an error.
+        std::fs::write(&path, b"ok \xff\xfe\n").expect("write");
+        assert_eq!(
+            read_console_log(&context).expect("lossy, not an error"),
+            "ok \u{fffd}\u{fffd}\n"
+        );
+    }
+
     // ---- the order the security argument rests on ------------------------
 
     #[test]
@@ -962,7 +1092,17 @@ mod tests {
         // asking a user to approve a grant set that cannot run would spend
         // their acknowledgement on an environment that then fails.
         let policy = policy(Tier::Allowlist, vec![network("github.com")]);
-        let result = check(
+        // Proxy mode needs the iron-proxy binary; point the env at a real
+        // file so the outcome does not depend on the host's PATH (nextest
+        // isolates env per test). The non-macOS branch below re-points it at
+        // a nonexistent path to test the refusal.
+        std::env::set_var(
+            crate::ironproxy::ENV_BIN,
+            std::env::current_exe().expect("the test binary is a file"),
+        );
+        // Underscored because only the macOS branch below reads it; on Linux
+        // the refusal branch re-runs `check` with the binary absent.
+        let _result = check(
             &policy,
             &tap::Capability::Missing {
                 helper: PathBuf::from("/usr/local/bin/rachna-netd"),
@@ -979,16 +1119,32 @@ mod tests {
             // A stock Mac cannot open /dev/bpf, but it does not need to:
             // the allowlist is enforced by the rootless CONNECT proxy, so
             // the policy IS enforceable and the gate says proxy mode.
-            let gate = result.expect("proxy mode is enforceable without root");
+            let gate = _result.expect("proxy mode is enforceable without root");
             assert!(gate.proxy, "macOS without tap must go proxy, not refuse");
         }
         #[cfg(not(target_os = "macos"))]
         {
+            // Linux has no tap helper yet, so a networked policy goes proxy
+            // mode — and with no iron-proxy binary that is unenforceable, so
+            // the refusal names the proxy binary, not the tap capability.
+            // Point the env at a path that does not exist so the outcome does
+            // not depend on the host's PATH (nextest isolates env per test).
+            std::env::set_var(crate::ironproxy::ENV_BIN, "/nonexistent/iron-proxy");
+            let result = check(
+                &policy,
+                &tap::Capability::Missing {
+                    helper: PathBuf::from("/usr/local/bin/rachna-netd"),
+                },
+                Approval::Unseen,
+                History::Fresh,
+                None,
+                false,
+            );
             let error = result.expect_err("an unenforceable policy must be refused");
             assert!(matches!(error, StartError::Unenforceable(_)), "{error:?}");
             // And the message is the capability one, not the grant summary.
             let text = error.to_string();
-            assert!(text.contains("CAP_NET_ADMIN"), "{text}");
+            assert!(text.contains("iron-proxy"), "{text}");
             assert!(
                 !text.contains("has not run here before"),
                 "the gate ran before the enforceability check: {text}"
@@ -997,16 +1153,42 @@ mod tests {
     }
 
     #[test]
+    fn proxy_mode_on_linux_needs_the_iron_proxy_binary_present() {
+        // Same policy, but the binary IS locatable (any real file satisfies
+        // the existence check — the spawn is validated later, at launch):
+        // the gate must say proxy mode, not refuse.
+        let policy = policy(Tier::Allowlist, vec![network("github.com")]);
+        let no_tap = tap::Capability::Unknown {
+            why: "rachna-netd is not built yet".to_owned(),
+        };
+        std::env::set_var(
+            crate::ironproxy::ENV_BIN,
+            std::env::current_exe().expect("the test binary is a file"),
+        );
+        let gate = check(
+            &policy,
+            &no_tap,
+            Approval::Unseen,
+            History::Fresh,
+            None,
+            false,
+        )
+        .expect("proxy mode with the binary present is enforceable");
+        assert!(gate.proxy, "a networked Linux policy must go proxy");
+    }
+
+    #[test]
     fn proxy_mode_refuses_a_forward_onto_the_proxy_bridge_port() {
         // In proxy mode the guest's 127.0.0.1:8080 is the proxy bridge, so a
         // forward aimed there would relay into the proxy — measured live:
-        // the host got the bridge's "CONNECT only" page. macOS-only branch,
-        // same cfg as the proxy_mode computation itself.
-        if !cfg!(target_os = "macos") {
-            return;
-        }
+        // the host got the bridge's "CONNECT only" page. Runs on both
+        // platforms: proxy mode is whatever the host cannot back with a tap.
+        std::env::set_var(
+            crate::ironproxy::ENV_BIN,
+            std::env::current_exe().expect("the test binary is a file"),
+        );
         let no_tap = tap::Capability::Unknown {
-            why: "no /dev/bpf access".to_owned(),
+            why: "no tap on this host".to_owned(),
         };
         let result = check(
             &policy(
@@ -1040,9 +1222,13 @@ mod tests {
     }
 
     #[test]
-    fn proxy_mode_needs_a_network_tier_and_no_tap_and_macos() {
+    fn proxy_mode_needs_a_network_tier_and_a_host_without_a_tap() {
+        std::env::set_var(
+            crate::ironproxy::ENV_BIN,
+            std::env::current_exe().expect("the test binary is a file"),
+        );
         let no_tap = tap::Capability::Unknown {
-            why: "no /dev/bpf access".to_owned(),
+            why: "no tap on this host".to_owned(),
         };
         // tier none: nothing network to enforce, so no proxy and no refusal.
         let gate = check(
@@ -1056,7 +1242,8 @@ mod tests {
         .expect("a none tier needs no capability");
         assert!(!gate.proxy);
 
-        // tap present: the broker path enforces on the data path, no proxy.
+        // tap present: the broker path enforces on the data path, no proxy,
+        // on either platform.
         let gate = check(
             &policy(Tier::Allowlist, vec![network("github.com")]),
             &tap::Capability::Present,
@@ -1068,7 +1255,8 @@ mod tests {
         .expect("enforceable");
         assert!(!gate.proxy);
 
-        // allowlist without tap: macOS goes proxy, anything else refuses.
+        // allowlist without tap: every host goes proxy (with the binary
+        // present, which this test arranges above).
         let result = check(
             &policy(Tier::Allowlist, vec![network("github.com")]),
             &no_tap,
@@ -1077,14 +1265,7 @@ mod tests {
             None,
             false,
         );
-        #[cfg(target_os = "macos")]
-        {
-            assert!(result.expect("proxy mode").proxy);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            assert!(matches!(result, Err(StartError::Unenforceable(_))));
-        }
+        assert!(result.expect("proxy mode").proxy);
     }
 
     #[test]
@@ -1590,6 +1771,143 @@ mod tests {
             "a LIVE record was cleared as stale"
         );
         let _ = std::fs::remove_dir_all(context.rachna_root.parent().expect("parent"));
+    }
+
+    #[test]
+    fn clearing_a_stale_record_removes_ephemeral_files_but_keeps_the_logs() {
+        // "Always clean it": a dead supervisor must not leave sockets,
+        // pids and request markers lying around looking like state — but
+        // console.log and supervisor.log are the evidence `rachna logs`
+        // and a post-mortem read, so they survive.
+        let context = context("clean");
+        let paths = context.paths();
+        let runtime = paths.runtime_dir();
+        std::fs::create_dir_all(&runtime).expect("dirs");
+        let record = supervise::Running {
+            processes: vec![supervise::Supervised {
+                role: supervise::Role::Supervisor,
+                pid: 0,
+            }],
+            transient: vec![runtime.join("vsock.sock")],
+        };
+        std::fs::write(supervise::state_file(&paths), record.to_text()).expect("write");
+        for name in [
+            "vsock.sock",
+            "supervisor.sock",
+            "held",
+            "suspend",
+            "agent.ready",
+        ] {
+            std::fs::write(runtime.join(name), b"x").expect("write");
+        }
+        std::fs::write(runtime.join("console.log"), b"RACHNA-READY\n").expect("write");
+        std::fs::write(runtime.join("supervisor.log"), b"note\n").expect("write");
+
+        clear_stale_record(&context);
+
+        assert!(!supervise::state_file(&paths).exists(), "record removed");
+        for name in [
+            "vsock.sock",
+            "supervisor.sock",
+            "held",
+            "suspend",
+            "agent.ready",
+        ] {
+            assert!(
+                !runtime.join(name).exists(),
+                "ephemeral {name} was left behind"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(runtime.join("console.log")).expect("kept"),
+            "RACHNA-READY\n",
+            "the console log is evidence, not state"
+        );
+        assert!(
+            runtime.join("supervisor.log").exists(),
+            "the supervisor log is evidence, not state"
+        );
+        let _ = std::fs::remove_dir_all(context.rachna_root.parent().expect("parent"));
+    }
+
+    #[test]
+    fn sweep_stale_cleans_dead_projects_keeps_live_ones_and_ignores_booting_ones() {
+        // The global half of "always clean it": `status --all` sweeps before
+        // listing. A project with no record at all is MID-BOOT (the state
+        // file is written after the children spawn), so its runtime dir
+        // must be left alone.
+        let root = std::env::temp_dir().join(format!("rachna-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+
+        let dead = ProjectId::new("dead-1111").expect("id");
+        let dead_paths = ProjectPaths::new(&root, &dead);
+        std::fs::create_dir_all(dead_paths.runtime_dir()).expect("dirs");
+        std::fs::write(
+            supervise::state_file(&dead_paths),
+            supervise::Running {
+                processes: vec![supervise::Supervised {
+                    role: supervise::Role::Hypervisor,
+                    pid: 0,
+                }],
+                transient: Vec::new(),
+            }
+            .to_text(),
+        )
+        .expect("write");
+        std::fs::write(dead_paths.runtime_dir().join("api.sock"), b"x").expect("write");
+        std::fs::write(dead_paths.runtime_dir().join("console.log"), b"boot\n").expect("write");
+
+        let live = ProjectId::new("live-2222").expect("id");
+        let live_paths = ProjectPaths::new(&root, &live);
+        std::fs::create_dir_all(live_paths.runtime_dir()).expect("dirs");
+        std::fs::write(
+            supervise::state_file(&live_paths),
+            supervise::Running {
+                processes: vec![supervise::Supervised {
+                    role: supervise::Role::Supervisor,
+                    pid: std::process::id(),
+                }],
+                transient: Vec::new(),
+            }
+            .to_text(),
+        )
+        .expect("write");
+        std::fs::write(live_paths.runtime_dir().join("api.sock"), b"x").expect("write");
+
+        let booting = ProjectId::new("boot-3333").expect("id");
+        let boot_paths = ProjectPaths::new(&root, &booting);
+        std::fs::create_dir_all(boot_paths.runtime_dir()).expect("dirs");
+        std::fs::write(boot_paths.runtime_dir().join("api.sock"), b"x").expect("write");
+
+        assert_eq!(sweep_stale(&root), 1, "exactly the dead project was swept");
+        assert!(
+            !supervise::state_file(&dead_paths).exists(),
+            "dead record gone"
+        );
+        assert!(
+            !dead_paths.runtime_dir().join("api.sock").exists(),
+            "dead socket gone"
+        );
+        assert!(
+            dead_paths.runtime_dir().join("console.log").exists(),
+            "evidence log kept"
+        );
+        assert!(
+            supervise::state_file(&live_paths).exists(),
+            "live record kept"
+        );
+        assert!(
+            live_paths.runtime_dir().join("api.sock").exists(),
+            "live socket kept"
+        );
+        assert!(
+            boot_paths.runtime_dir().join("api.sock").exists(),
+            "a project mid-boot (no record yet) must not be swept"
+        );
+        // Idempotent: a second sweep finds nothing.
+        assert_eq!(sweep_stale(&root), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // ---- the snapshot's own grant record ---------------------------------

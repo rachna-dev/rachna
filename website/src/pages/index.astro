@@ -1,0 +1,186 @@
+---
+import Base from "../layouts/Base.astro";
+const base = import.meta.env.BASE_URL;
+---
+
+<Base title="rachna — one isolated Linux VM per project">
+  <header class="hero wrap">
+    <h1>
+      Your project's code runs in<br />
+      <span class="grad">its own Linux VM.</span>
+    </h1>
+    <p class="lede">
+      Rachna gives every project a virtual machine with <strong>deny-by-default</strong>
+      access to your host — no network, no filesystem, no credentials — unless its
+      <code>rachna.nix</code> says so. Pause it, snapshot it, throw it away.
+    </p>
+    <div class="cta-row">
+      <a class="btn primary" href={`${base}docs/`}>Get started in 5 minutes</a>
+      <a class="btn" href={`${base}examples/`}>See examples</a>
+      <a class="btn" href="https://github.com/rachna-dev/rachna">GitHub</a>
+    </div>
+    <div class="install">
+      <pre><code>brew tap rachna-dev/rachna &amp;&amp; brew install rachna
+<span style="color:#9aa3b8"># or, without Homebrew:</span>
+curl -fsSL https://raw.githubusercontent.com/rachna-dev/rachna/main/ci/install.sh | sh</code></pre>
+    </div>
+  </header>
+
+  <section class="wrap" id="quickstart">
+    <h2><span class="kicker">Quickstart</span>From zero to a running VM</h2>
+    <p class="sub">No nix on your machine, no root, no password. The guest image ships with nix inside it.</p>
+    <pre><code>mkdir ~/Projects/hello &amp;&amp; cd ~/Projects/hello
+rachna init --template minimal      <span style="color:#9aa3b8"># or: node-postgres, devenv — or plain `rachna init`</span>
+rachna start                        <span style="color:#9aa3b8"># prints the grants, waits for `a`, boots, drops you INTO the guest shell</span>
+
+<span style="color:#9aa3b8"># ...in the guest: your project is /workspace, read-write. `exit` leaves the VM running.</span>
+
+<span style="color:#9aa3b8"># from another terminal on your host:</span>
+rachna exec "rg --version"          <span style="color:#9aa3b8"># run a command in the SAME running VM</span>
+rachna status --all                 <span style="color:#9aa3b8"># every project with a live VM</span>
+rachna suspend &amp;&amp; rachna resume <span style="color:#9aa3b8"># park it and bring it back (1.3s/0.8s macOS, 44ms/150ms Linux — measured)</span>
+rachna completions bash &gt; /etc/bash_completion.d/rachna  <span style="color:#9aa3b8"># or: source &lt;(rachna completions zsh)</span>
+rachna stop</code></pre>
+  </section>
+
+  <section class="wrap" id="features">
+    <h2><span class="kicker">Why</span>Containers share your kernel. This doesn't.</h2>
+    <p class="sub">
+      The claim is that a compromised dependency in one project cannot read your SSH
+      keys, reach your other projects, or phone home. Hardware virtualization is the
+      boundary; the policy file decides what crosses it.
+    </p>
+    <div class="cards">
+      <div class="card">
+        <div class="glyph">🗂️</div>
+        <h3>One file is the only authority</h3>
+        <p><code>rachna.nix</code> lives in your repo. There are deliberately no
+        <code>allow</code>/<code>add</code> commands — nothing grants anything that
+        isn't written down, and the grants print every single start.</p>
+      </div>
+      <div class="card">
+        <div class="glyph">🚫</div>
+        <h3>Deny-by-default, structurally</h3>
+        <p><code>tier = "none"</code> means no network device at all — there is no
+        data path to bypass. An allowlist is enforced per connection by a host-side
+        CONNECT proxy the guest cannot interfere with. No root needed, on macOS
+        or Linux.</p>
+      </div>
+      <div class="card">
+        <div class="glyph">🔌</div>
+        <h3>Ports, files, tools, env — declared</h3>
+        <p>Port forwards bind 127.0.0.1 on the host and relay over vsock. Extra
+        directories mount read-only by default. Exposed tools (like your LSP) run
+        inside the VM. Secrets never enter the VM — the guest gets a placeholder.</p>
+      </div>
+      <div class="card">
+        <div class="glyph">💤</div>
+        <h3>Pause, snapshot, throw away</h3>
+        <p><code>rachna suspend</code> parks a project at zero vCPU — 1.3s on
+        macOS, 44ms on Linux (measured); <code>resume</code> brings it back in
+        0.8s / ~150ms. Each directory with a
+        <code>rachna.nix</code> is its own VM — several run at once.</p>
+      </div>
+      <div class="card">
+        <div class="glyph">🖥️</div>
+        <h3>Your editor stays on the host</h3>
+        <p>Symlink <code>rachna</code> as <code>rust-analyzer</code> and your editor
+        runs the tool on the host while it executes in the VM. <code>rachna exec</code>
+        streams any command's output and exit code.</p>
+      </div>
+      <div class="card">
+        <div class="glyph">📦</div>
+        <h3>Any nixpkgs package, in the VM</h3>
+        <p>Declare <code>environment.packages = [ "nodejs_22" "postgresql_16" ]</code>
+        and the guest installs them at boot with its own nix — through the enforcing
+        proxy, so only allowlisted hosts answer.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap" id="how">
+    <h2><span class="kicker">How it works</span>Enforced on the host, never trusted to the guest</h2>
+    <p class="sub">Four channels cross the boundary, all declared in <code>rachna.nix</code>, all enforced host-side.</p>
+    <table>
+      <tr><th>Channel</th><th>Declared as</th><th>Direction</th><th>Status</th></tr>
+      <tr>
+        <td>Workspace + mounts</td>
+        <td>project dir is automatic (<code>/workspace</code>, rw); <code>filesystem.mounts</code> for the rest</td>
+        <td>host ↔ guest files (virtiofs)</td>
+        <td><span class="pill ok">working</span></td>
+      </tr>
+      <tr>
+        <td>Port forwards</td>
+        <td><code>ports = [ &#123; guest = 6379; host = 6379; &#125; ]</code></td>
+        <td>host <code>127.0.0.1:host</code> → guest <code>:guest</code> over vsock</td>
+        <td><span class="pill ok">live-verified</span></td>
+      </tr>
+      <tr>
+        <td>Tool shims</td>
+        <td><code>tools = [ &#123; kind = "lsp"; name = "rust-analyzer"; &#125; ]</code> + symlink</td>
+        <td>you run the tool on the host; it executes in the VM</td>
+        <td><span class="pill ok">working</span></td>
+      </tr>
+      <tr>
+        <td>Network (allowlist)</td>
+        <td><code>network.allow = [ "cache.nixos.org:443" ]</code></td>
+        <td>guest has no NIC; every CONNECT crosses the host proxy on vsock 41080</td>
+        <td><span class="pill ok">live-verified</span></td>
+      </tr>
+      <tr>
+        <td>Secrets</td>
+        <td><code>secrets = [ "GITHUB_TOKEN" ]</code></td>
+        <td>guest sees a placeholder; the real value never enters the VM</td>
+        <td><span class="pill wip">placeholder only</span></td>
+      </tr>
+    </table>
+
+    <div class="flow" style="margin-top:1.5rem">
+      <pre><code>you                      rachna (host binary)              guest VM
+│  rachna start ────────► │ gate: print grants, wait `a`   │
+│                          │ supervisor holds the VM        │
+│                          │   supervisor.sock              │
+│                          │     │ vsock 42424/42425 ──────►│ rachna-guest-agent
+│  ◄── guest shell ◄──────┼── supervisor.sock ◄─ frames ──┘
+│  rachna exec "cmd" ────► │ supervisor.sock ── Exec ─────► agent ──► sh -c "cmd"
+│  ◄── output + exit code ┘
+│  app on 127.0.0.1:6379 ► │ listener ── vsock ──► forwarder ──► guest :6379
+└── terminal closes ─────► SIGHUP → graceful shutdown</code></pre>
+    </div>
+  </section>
+
+  <section class="wrap" id="platforms">
+    <h2><span class="kicker">Platforms</span>Honest status</h2>
+    <table>
+      <tr><th></th><th>Hypervisor</th><th>Status</th></tr>
+      <tr><td>macOS, Apple Silicon</td><td>Virtualization.framework</td><td><span class="pill ok">working</span> end to end, no nix on the Mac</td></tr>
+      <tr><td>Linux, x86_64</td><td>Cloud Hypervisor</td><td><span class="pill ok">working</span> boot, exec over vsock, proxy-mode enforcement — verified on a stock x86_64 Linux box</td></tr>
+      <tr><td>Linux, aarch64</td><td>Cloud Hypervisor</td><td><span class="pill wip">builds</span> image builds; not yet run on ARM hardware</td></tr>
+      <tr><td>Windows</td><td>—</td><td><span class="pill no">not planned yet</span></td></tr>
+    </table>
+  </section>
+
+  <section class="wrap">
+    <h2><span class="kicker">Examples</span>Copy, run, edit</h2>
+    <p class="sub">Three runnable projects ship in the repo — or write one straight into your project:</p>
+    <pre><code>rachna init --template node-postgres   <span style="color:#9aa3b8"># also: minimal, devenv</span></code></pre>
+    <div class="cards" style="margin-top:1.2rem">
+      <div class="card"><h3><a href={`${base}examples/`}>minimal</a></h3><p>A bare <code>rachna.nix</code> plus ripgrep and jq. The common case.</p></div>
+      <div class="card"><h3><a href={`${base}examples/`}>node-postgres</a></h3><p>Node + Postgres inside the VM, both ports forwarded to 127.0.0.1 on your host.</p></div>
+      <div class="card"><h3><a href={`${base}examples/`}>devenv</a></h3><p>devenv and direnv as plain packages — the guest consumes <code>devenv.nix</code> itself.</p></div>
+    </div>
+  </section>
+
+  <section class="wrap" id="install">
+    <h2><span class="kicker">Install</span>Two commands, nothing else</h2>
+    <pre><code>brew tap rachna-dev/rachna &amp;&amp; brew install rachna
+<span style="color:#9aa3b8"># or:</span>
+curl -fsSL https://raw.githubusercontent.com/rachna-dev/rachna/main/ci/install.sh | sh</code></pre>
+    <p class="sub" style="margin-top:1rem">
+      Fetches the binary and the guest image for your machine, verifies both against
+      published checksums, and puts <code>rachna</code> in <code>~/.local/bin</code>.
+      Pin a version with <code>RACHNA_VERSION=v0.1.0</code>. Building from source needs
+      nix with flakes — see <a href={`${base}docs/`}>the docs</a>.
+    </p>
+  </section>
+</Base>

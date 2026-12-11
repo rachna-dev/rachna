@@ -175,6 +175,7 @@ pub mod enforcement;
 pub mod exclusion;
 pub mod exec;
 pub mod grant;
+pub mod ironproxy;
 pub mod layout;
 pub mod lifecycle;
 pub mod lock;
@@ -187,6 +188,7 @@ pub mod synthesize;
 pub mod tap;
 pub mod transport;
 pub mod untrusted;
+pub mod vsock;
 
 #[cfg(test)]
 mod json_limits {
@@ -211,6 +213,7 @@ mod json_limits {
 }
 pub mod backend;
 pub mod boot;
+pub mod chapi;
 pub mod cli;
 pub mod config;
 pub mod nixparse;

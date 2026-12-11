@@ -21,11 +21,16 @@
 use crate::layout::ProjectPaths;
 use std::path::PathBuf;
 
-/// The extension every snapshot file carries.
+/// The extension every snapshot file carries on macOS.
 ///
 /// Apple's own, so a user who finds one in Finder sees something their
 /// system recognises rather than an opaque blob.
 const EXTENSION: &str = "vzvmsave";
+
+/// The extension the Linux/CH backend's snapshot carries — a DIRECTORY
+/// Cloud Hypervisor writes (`04` §3: snapshot destination is a directory),
+/// not a single file.
+const CH_EXTENSION: &str = "chsnap";
 
 /// The name used when `suspend` is given none.
 ///
@@ -133,11 +138,45 @@ impl SnapshotName {
     pub fn path(&self, paths: &ProjectPaths) -> PathBuf {
         paths.snapshot_dir().join(format!("{}.{EXTENSION}", self.0))
     }
+
+    /// Where this snapshot lives on the CURRENT backend: VZ writes one
+    /// file (`.vzvmsave`); CH writes a directory (`.chsnap`), because its
+    /// snapshot API takes a destination directory (`04` §3).
+    ///
+    /// Callers that touch the snapshot on disk go through this rather than
+    /// [`Self::path`], so a project that suspends on one platform and is
+    /// resumed on the other looks in the right place.
+    #[must_use]
+    pub fn backend_path(&self, paths: &ProjectPaths) -> PathBuf {
+        let file = self.path(paths);
+        if cfg!(target_os = "macos") {
+            file
+        } else {
+            file.with_extension(CH_EXTENSION)
+        }
+    }
 }
 
 impl std::fmt::Display for SnapshotName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// The bytes a snapshot occupies on disk — a file's length on macOS, the
+/// sum of the directory's contents on Linux/CH, whose snapshot is a
+/// directory (`04` §3), not a single file.
+#[must_use]
+pub fn size_on_disk(path: &std::path::Path) -> u64 {
+    if path.is_dir() {
+        std::fs::read_dir(path).map_or(0, |entries| {
+            entries
+                .flatten()
+                .map(|entry| size_on_disk(&entry.path()))
+                .sum()
+        })
+    } else {
+        std::fs::metadata(path).map_or(0, |metadata| metadata.len())
     }
 }
 
@@ -213,7 +252,11 @@ pub fn list(paths: &ProjectPaths) -> Vec<Snapshot> {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if path.extension()? != EXTENSION {
+            // Both backends' extensions: a `.vzvmsave` file (macOS) or a
+            // `.chsnap` directory (Linux/CH). Anything else in the
+            // directory is not a snapshot.
+            let extension = path.extension()?.to_str()?;
+            if extension != EXTENSION && extension != CH_EXTENSION {
                 return None;
             }
             let stem = path.file_stem()?.to_str()?;
@@ -336,6 +379,48 @@ mod tests {
             name.path(&paths),
             paths.snapshot_dir().join("before-upgrade.vzvmsave")
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn size_on_disk_sums_directories_and_reads_files() {
+        let root = std::env::temp_dir().join(format!("rachna-snapsize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("snap.chsnap")).expect("dir");
+        std::fs::write(root.join("snap.chsnap/memory"), b"x".repeat(100)).expect("write");
+        std::fs::write(root.join("snap.chsnap/config"), b"y".repeat(28)).expect("write");
+        std::fs::write(root.join("latest.vzvmsave"), b"z".repeat(500)).expect("write");
+        assert_eq!(size_on_disk(&root.join("snap.chsnap")), 128);
+        assert_eq!(size_on_disk(&root.join("latest.vzvmsave")), 500);
+        assert_eq!(size_on_disk(&root.join("missing")), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backend_path_uses_the_current_platforms_shape() {
+        let (paths, _) = paths("app");
+        let name = SnapshotName::new("keep").expect("name");
+        let path = name.backend_path(&paths);
+        if cfg!(target_os = "macos") {
+            assert!(path.ends_with("keep.vzvmsave"), "{}", path.display());
+        } else {
+            assert!(path.ends_with("keep.chsnap"), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn list_accepts_both_backends_extensions() {
+        let (paths, root) = paths("list");
+        std::fs::create_dir_all(paths.snapshot_dir().join("linuxy.chsnap")).expect("dir");
+        std::fs::write(paths.snapshot_dir().join("mac.vzvmsave"), b"m").expect("write");
+        std::fs::write(paths.snapshot_dir().join("notes.txt"), b"n").expect("write");
+        let names: Vec<String> = list(&paths)
+            .iter()
+            .map(|s| s.name.as_str().to_owned())
+            .collect();
+        assert!(names.contains(&"linuxy".to_owned()), "{names:?}");
+        assert!(names.contains(&"mac".to_owned()), "{names:?}");
+        assert!(!names.contains(&"notes".to_owned()), "{names:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

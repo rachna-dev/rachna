@@ -151,6 +151,14 @@ pub enum DenyReason {
     /// behalf is not a boundary, because the guest can dial an IP and skip DNS
     /// (`02` §7). It is a distinct denial so it can be explained distinctly.
     DirectAddressBypass { literal: String },
+    /// An allowlisted *name* resolved to an address the proxy must never
+    /// dial (loopback, link-local/metadata, unspecified, multicast).
+    ///
+    /// Distinct from [`DenyReason::DirectAddressBypass`]: the guest did not
+    /// dial a literal, it used a name — but DNS rebound that name onto a
+    /// sensitive address, so the allowlist match is worthless. The check
+    /// runs on the resolved address, host-side, at dial time.
+    ResolvedAddressDenied { host: String, address: String },
     /// The tier permits network but not *this* address.
     ///
     /// `tier = "internet"` is "every public host, never this machine's
@@ -186,6 +194,7 @@ impl DenyReason {
             | Self::NoMatchingGrant { category }
             | Self::BackendCannotEnforce { category } => Some(*category),
             Self::DirectAddressBypass { .. }
+            | Self::ResolvedAddressDenied { .. }
             | Self::AddressOutsideTier { .. }
             | Self::InsufficientAccess { .. }
             | Self::ToolRoleForbids { .. } => None,
@@ -207,7 +216,10 @@ impl DenyReason {
             Self::ProfileForbids { .. }
             | Self::ToolRoleForbids { .. }
             | Self::BackendCannotEnforce { .. }
-            | Self::AddressOutsideTier { .. } => false,
+            | Self::AddressOutsideTier { .. }
+            // No grant can fix this: adding the name to the allowlist would
+            // still resolve to the denied address.
+            | Self::ResolvedAddressDenied { .. } => false,
         }
     }
 }
@@ -382,6 +394,10 @@ mod tests {
             DenyReason::DirectAddressBypass {
                 literal: "10.0.0.1:443".to_owned(),
             },
+            DenyReason::ResolvedAddressDenied {
+                host: "metadata.example".to_owned(),
+                address: "169.254.169.254".to_owned(),
+            },
             DenyReason::AddressOutsideTier {
                 address: "192.168.1.1".to_owned(),
             },
@@ -405,6 +421,7 @@ mod tests {
             match reason {
                 DenyReason::ProfileForbids { .. }
                 | DenyReason::DirectAddressBypass { .. }
+                | DenyReason::ResolvedAddressDenied { .. }
                 | DenyReason::AddressOutsideTier { .. }
                 | DenyReason::NoMatchingGrant { .. }
                 | DenyReason::InsufficientAccess { .. }

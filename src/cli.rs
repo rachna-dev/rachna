@@ -60,7 +60,7 @@ pub enum Invocation {
 /// execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// `rachna init [--template <url>]`
+    /// `rachna init [--template <name>]` — `<name>` selects a bundled example.
     Init { template: Option<String> },
     /// `rachna start`
     ///
@@ -122,6 +122,20 @@ pub enum Command {
     /// `rachna run <name>` — run a declared `entrypoints.<name>` in the
     /// running environment. Same channel as [`Command::Exec`].
     Run { name: String },
+    /// `rachna completions <shell>` — print a shell-completion script.
+    ///
+    /// DX, not function: the verb list is short enough to memorise, but a
+    /// shell that completes it is the difference between remembering and
+    /// looking up. bash/zsh/fish; anything else is refused with the names,
+    /// because a script for a shell nobody here wrote would be a lie.
+    Completions { shell: String },
+    /// `rachna logs [-f]` — print the guest's serial console log.
+    ///
+    /// The console is a file (`layout.rs`), and it is the only honest
+    /// evidence a boot happened — `start` prints its path. `00` §5.2 lists
+    /// `logs` for exactly this: when a boot went wrong, this is where you
+    /// look. `-f` follows it like `tail -f`.
+    Logs { follow: bool },
     /// `rachna --version`
     Version,
     /// `rachna --help` or no arguments.
@@ -150,6 +164,8 @@ impl Command {
             Self::Status { .. } => "status",
             Self::Exec { .. } => "exec",
             Self::Run { .. } => "run",
+            Self::Completions { .. } => "completions",
+            Self::Logs { .. } => "logs",
             Self::Version => "--version",
             Self::Help => "--help",
         }
@@ -385,6 +401,10 @@ const COMMANDS: &[&str] = &[
     "resume",
     "snapshots",
     "status",
+    "exec",
+    "run",
+    "completions",
+    "logs",
 ];
 
 fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
@@ -410,6 +430,8 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         "status" => parse_status(rest),
         "exec" => parse_exec(rest),
         "run" => parse_run(rest),
+        "completions" => parse_completions(rest),
+        "logs" => parse_logs(rest),
         other => Err(CliError::UnknownCommand {
             given: other.to_owned(),
             suggestion: nearest_command(other),
@@ -425,7 +447,7 @@ fn parse_init(args: &[OsString]) -> Result<Command, CliError> {
             "--template" => {
                 let value = iter.next().ok_or(CliError::MissingArgument {
                     command: "init",
-                    what: "a URL after `--template`",
+                    what: "an example name after `--template` (minimal, node-postgres, devenv)",
                 })?;
                 template = Some(
                     value
@@ -527,6 +549,12 @@ fn parse_exec(args: &[OsString]) -> Result<Command, CliError> {
             what: "a command, as in `rachna exec \"npm run dev\"`",
         });
     }
+    // `rachna exec -- "cmd"` is the natural spelling; the `--` is a separator,
+    // not part of the command line the guest shell should see.
+    let args = match args.split_first() {
+        Some((first, rest)) if first == "--" => rest,
+        _ => args,
+    };
     let words: Vec<String> = args
         .iter()
         .map(|arg| {
@@ -550,6 +578,40 @@ fn parse_run(args: &[OsString]) -> Result<Command, CliError> {
         .ok_or(CliError::NotUtf8 { command: "run" })?
         .to_owned();
     expect_no_args("run", &args[1..], Command::Run { name })
+}
+
+/// `rachna completions <shell>` — the shell is positional because it is the
+/// argument: `rachna completions zsh` reads the way a person says it.
+fn parse_completions(args: &[OsString]) -> Result<Command, CliError> {
+    let shell = args.first().ok_or(CliError::MissingArgument {
+        command: "completions",
+        what: "a shell: bash, zsh or fish",
+    })?;
+    let shell = shell
+        .to_str()
+        .ok_or(CliError::NotUtf8 {
+            command: "completions",
+        })?
+        .to_owned();
+    expect_no_args("completions", &args[1..], Command::Completions { shell })
+}
+
+/// `rachna logs [-f|--follow]` — the only flag is whether to keep watching,
+/// so there is no positional argument to get wrong.
+fn parse_logs(args: &[OsString]) -> Result<Command, CliError> {
+    let mut follow = false;
+    for arg in args {
+        match arg.to_string_lossy().as_ref() {
+            "-f" | "--follow" => follow = true,
+            flag => {
+                return Err(CliError::UnexpectedFlag {
+                    command: "logs",
+                    flag: flag.to_owned(),
+                })
+            }
+        }
+    }
+    Ok(Command::Logs { follow })
 }
 
 fn expect_no_args(
@@ -593,6 +655,154 @@ fn nearest_command(given: &str) -> Option<&'static str> {
 /// help with nothing to catch it. Found while moving [`Command::verb`] for
 /// the same reason (AGENTS.md, "Unfalsifiable code"): `main.rs` is untested
 /// by design, so nothing with observable behaviour belongs in it.
+/// The example projects bundled into the binary, for `rachna init --template`.
+///
+/// `include_str!` against `examples/` so the binary and the repo cannot
+/// drift: editing `examples/node-postgres/rachna.nix` changes what
+/// `--template node-postgres` writes, in the same commit.
+///
+/// Each entry is `(file name, contents)` — the whole example directory, not
+/// just `rachna.nix`, so `--template node-postgres` also lands `server.js`
+/// and `start.sh`.
+#[must_use]
+pub fn bundled_example(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    Some(match name {
+        "minimal" => &[
+            ("rachna.nix", include_str!("../examples/minimal/rachna.nix")),
+            ("README.md", include_str!("../examples/minimal/README.md")),
+        ],
+        "node-postgres" => &[
+            (
+                "rachna.nix",
+                include_str!("../examples/node-postgres/rachna.nix"),
+            ),
+            (
+                "server.js",
+                include_str!("../examples/node-postgres/server.js"),
+            ),
+            (
+                "start.sh",
+                include_str!("../examples/node-postgres/start.sh"),
+            ),
+            (
+                "README.md",
+                include_str!("../examples/node-postgres/README.md"),
+            ),
+        ],
+        "devenv" => &[
+            ("rachna.nix", include_str!("../examples/devenv/rachna.nix")),
+            ("devenv.nix", include_str!("../examples/devenv/devenv.nix")),
+            ("README.md", include_str!("../examples/devenv/README.md")),
+        ],
+        _ => return None,
+    })
+}
+
+/// The names [`bundled_example`] accepts, for the error message when the user
+/// typos one.
+pub const EXAMPLE_NAMES: &[&str] = &["minimal", "node-postgres", "devenv"];
+
+/// The shells [`completions_script`] answers for.
+pub const COMPLETION_SHELLS: &[&str] = &["bash", "zsh", "fish"];
+
+/// The bash script, printed by `rachna completions bash`.
+///
+/// Hand-written like the help text, for the same reason: the surface is
+/// small and static, and a generated script would need a framework the crate
+/// deliberately does not have. A test asserts every verb, flag and example
+/// name appears in each script, so the scripts cannot drift from the parser.
+const BASH_COMPLETION: &str = r#"# bash completion for rachna — install with: source <(rachna completions bash)
+_rachna() {
+    local cur prev
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    if [[ ${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=($(compgen -W 'init start stop suspend resume snapshots status exec run completions logs' -- "$cur"))
+        return 0
+    fi
+    case "$prev" in
+        init)        COMPREPLY=($(compgen -W '--template' -- "$cur")) ;;
+        --template)  COMPREPLY=($(compgen -W 'minimal node-postgres devenv' -- "$cur")) ;;
+        status)      COMPREPLY=($(compgen -W '--all' -- "$cur")) ;;
+        completions) COMPREPLY=($(compgen -W 'bash zsh fish' -- "$cur")) ;;
+        logs)        COMPREPLY=($(compgen -W '-f --follow' -- "$cur")) ;;
+    esac
+    return 0
+}
+complete -F _rachna rachna
+"#;
+
+/// The zsh script, printed by `rachna completions zsh`.
+const ZSH_COMPLETION: &str = r#"#compdef rachna
+# zsh completion for rachna — install with:
+#   rachna completions zsh > "${fpath[1]}/_rachna"   # then restart the shell
+_rachna() {
+    local -a verbs examples
+    verbs=(
+        'init:write a starting rachna.nix'
+        'start:start or resume the environment'
+        'stop:stop the environment'
+        'suspend:write memory to disk and stop'
+        'resume:bring a suspended environment back'
+        'snapshots:list parked snapshots'
+        'status:what is running and allowed'
+        'exec:run a command in the environment'
+        'run:run a declared entrypoint'
+        'completions:print a completion script'
+        'logs:print the guest console log'
+    )
+    examples=(minimal node-postgres devenv)
+    if (( CURRENT == 2 )); then
+        _describe 'rachna command' verbs
+        return 0
+    fi
+    case "${words[CURRENT-1]}" in
+        init)        _values 'init option' '--template[copy a bundled example]' ;;
+        --template)  _describe 'example' examples ;;
+        status)      _values 'status option' '--all[list every project with a live VM]' ;;
+        completions) _values 'shell' bash zsh fish ;;
+        logs)        _values 'logs option' '-f[follow the log]' '--follow[follow the log]' ;;
+    esac
+    return 0
+}
+"#;
+
+/// The fish script, printed by `rachna completions fish`.
+const FISH_COMPLETION: &str = r#"# fish completion for rachna — install with:
+#   rachna completions fish > ~/.config/fish/completions/rachna.fish
+complete -c rachna -n '__fish_use_subcommand' -f -a init        -d 'write a starting rachna.nix'
+complete -c rachna -n '__fish_use_subcommand' -f -a start       -d 'start or resume the environment'
+complete -c rachna -n '__fish_use_subcommand' -f -a stop        -d 'stop the environment'
+complete -c rachna -n '__fish_use_subcommand' -f -a suspend     -d 'write memory to disk and stop'
+complete -c rachna -n '__fish_use_subcommand' -f -a resume      -d 'bring a suspended environment back'
+complete -c rachna -n '__fish_use_subcommand' -f -a snapshots   -d 'list parked snapshots'
+complete -c rachna -n '__fish_use_subcommand' -f -a status      -d 'what is running and allowed'
+complete -c rachna -n '__fish_use_subcommand' -f -a exec        -d 'run a command in the environment'
+complete -c rachna -n '__fish_use_subcommand' -f -a run         -d 'run a declared entrypoint'
+complete -c rachna -n '__fish_use_subcommand' -f -a completions -d 'print a completion script'
+complete -c rachna -n '__fish_seen_subcommand_from init' -f -a '--template' -d 'copy a bundled example'
+complete -c rachna -n '__fish_seen_subcommand_from init; and __fish_seen_argument --template' -f -a 'minimal node-postgres devenv'
+complete -c rachna -n '__fish_seen_subcommand_from status' -f -a '--all' -d 'list every project with a live VM'
+complete -c rachna -n '__fish_seen_subcommand_from completions' -f -a 'bash zsh fish' -d 'shell'
+complete -c rachna -n '__fish_use_subcommand' -f -a logs -d 'print the guest console log'
+complete -c rachna -n '__fish_seen_subcommand_from logs' -f -a '-f --follow' -d 'follow the log'
+"#;
+
+/// The completion script for a shell, for `rachna completions <shell>`.
+///
+/// [`None`] for a shell with no script here — the caller refuses with the
+/// names rather than printing something that was never written.
+#[must_use]
+pub fn completions_script(shell: &str) -> Option<&'static str> {
+    Some(match shell {
+        "bash" => BASH_COMPLETION,
+        "zsh" => ZSH_COMPLETION,
+        "fish" => FISH_COMPLETION,
+        _ => return None,
+    })
+}
+
 #[must_use]
 pub fn help() -> String {
     format!(
@@ -603,7 +813,9 @@ USAGE
   rachna <command> [options]
 
 ENVIRONMENT
-  init [--template <url>]   write a starting rachna.nix
+  init [--template <name>]  write a starting rachna.nix; `--template` copies
+                            a bundled example (minimal, node-postgres, devenv)
+                            into this directory
   start                     start or resume, then at a terminal drop you
                             into the guest shell (exit leaves it running;
                             `rachna stop` stops it). Installs declared
@@ -620,6 +832,10 @@ ENVIRONMENT
                             --all lists every project with a live VM
   exec <command>            run a command in the RUNNING environment
   run <name>                run a declared entrypoints.<name> in it
+  completions <shell>       print a shell-completion script (bash, zsh, fish),
+                            e.g. `source <(rachna completions bash)`
+  logs [-f]                 print the guest's console log (the file `start`
+                            prints); -f follows it like tail -f
 
 TOOL SHIMS  (symlink rachna as the tool's name, e.g. ~/.rachna/bin/rust-analyzer)
   <tool> [args...]          run an EXPOSED tool (tools.expose in rachna.nix)
@@ -860,6 +1076,13 @@ mod tests {
             matches!(&bare, CliError::MissingArgument { what, .. } if what.contains("a command")),
             "{bare:?}"
         );
+        // A leading `--` is a separator, not part of the command.
+        assert_eq!(
+            command(&["rachna", "exec", "--", "uname -a"]),
+            Command::Exec {
+                command: "uname -a".to_owned()
+            }
+        );
     }
 
     #[test]
@@ -872,6 +1095,92 @@ mod tests {
         );
         assert!(parse(&["rachna", "run"]).is_err());
         assert!(parse(&["rachna", "run", "a", "b"]).is_err());
+    }
+
+    // ---- completions ------------------------------------------------------
+
+    #[test]
+    fn completions_parses_its_shell_and_refuses_the_rest() {
+        assert_eq!(
+            command(&["rachna", "completions", "zsh"]),
+            Command::Completions {
+                shell: "zsh".to_owned()
+            }
+        );
+        // The shell is positional, so a flag is refused like any extra word.
+        let flagged = parse(&["rachna", "completions", "--shell", "zsh"])
+            .expect_err("the shell is positional, not a flag");
+        assert!(
+            matches!(&flagged, CliError::UnexpectedFlag { command, .. } if *command == "completions"),
+            "{flagged:?}"
+        );
+        let bare = parse(&["rachna", "completions"]).expect_err("needs a shell");
+        assert!(
+            matches!(&bare, CliError::MissingArgument { command, what } if *command == "completions" && what.contains("bash")),
+            "{bare:?}"
+        );
+        let extra = parse(&["rachna", "completions", "bash", "zsh"]).expect_err("one shell only");
+        assert!(
+            matches!(&extra, CliError::UnexpectedFlag { command, .. } if *command == "completions"),
+            "{extra:?}"
+        );
+    }
+
+    #[test]
+    fn every_completion_script_covers_every_verb_flag_and_example() {
+        // The scripts are hand-written, so this is the only thing keeping
+        // them honest — the same drift the help test guards against.
+        for shell in COMPLETION_SHELLS {
+            let script = completions_script(shell).expect("a shipped script");
+            assert!(
+                script.len() > 200,
+                "the {shell} script is suspiciously short: {script}"
+            );
+            for verb in COMMANDS {
+                assert!(
+                    script.contains(verb),
+                    "`{verb}` parses but is missing from the {shell} script"
+                );
+            }
+            for flag in ["--template", "--all"] {
+                assert!(
+                    script.contains(flag),
+                    "`{flag}` parses but is missing from the {shell} script"
+                );
+            }
+            for example in EXAMPLE_NAMES {
+                assert!(
+                    script.contains(example),
+                    "`{example}` is a bundled template but missing from the {shell} script"
+                );
+            }
+        }
+        // A shell with no script gets None — the caller refuses with the
+        // names rather than printing something that was never written.
+        for unknown in ["powershell", "elvish", ""] {
+            assert!(completions_script(unknown).is_none(), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn logs_parses_its_follow_flag_and_nothing_else() {
+        assert_eq!(
+            command(&["rachna", "logs"]),
+            Command::Logs { follow: false }
+        );
+        assert_eq!(
+            command(&["rachna", "logs", "-f"]),
+            Command::Logs { follow: true }
+        );
+        assert_eq!(
+            command(&["rachna", "logs", "--follow"]),
+            Command::Logs { follow: true }
+        );
+        let extra = parse(&["rachna", "logs", "now"]).expect_err("no positional argument");
+        assert!(
+            matches!(&extra, CliError::UnexpectedFlag { command, .. } if *command == "logs"),
+            "{extra:?}"
+        );
     }
 
     #[test]
@@ -1000,6 +1309,27 @@ mod tests {
             text.contains("does not take"),
             "the error should say the flag is not taken: {text}"
         );
+    }
+
+    #[test]
+    fn bundled_examples_exist_and_their_rachna_nix_parses() {
+        // Every name in EXAMPLE_NAMES must resolve, and its rachna.nix must
+        // be real nix the config parser accepts — a template that fails to
+        // parse is a broken first-run experience (21 §2.5).
+        assert_eq!(EXAMPLE_NAMES, ["minimal", "node-postgres", "devenv"]);
+        for name in EXAMPLE_NAMES {
+            let files = bundled_example(name).unwrap_or_else(|| panic!("no example {name}"));
+            let config = files
+                .iter()
+                .find(|(f, _)| *f == "rachna.nix")
+                .unwrap_or_else(|| panic!("{name} has no rachna.nix"));
+            crate::nixparse::parse(config.1)
+                .unwrap_or_else(|e| panic!("example {name} rachna.nix does not parse: {e}"));
+        }
+        assert!(bundled_example("nope").is_none());
+        // The node-postgres example ships its app files too, not just config.
+        let np = bundled_example("node-postgres").expect("exists");
+        assert!(np.iter().any(|(f, _)| *f == "server.js"), "{np:?}");
     }
 
     #[test]

@@ -55,8 +55,10 @@ fn launch(kernel: PathBuf, initrd: PathBuf, dir: &std::path::Path) -> Launch {
         shares: Vec::new(),
         console_log: dir.join("console.log"),
         api_socket: dir.join("api.sock"),
+        snapshot_dir: None,
         network: None,
         proxy: false,
+        vsock_uds: None,
     }
 }
 

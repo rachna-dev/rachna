@@ -6,7 +6,7 @@ put them in the image; `devenv.nix` and `.envrc` are the guest's business —
 
 ```sh
 cd examples/devenv
-rachna start                 # builds the image, boots the VM
+rachna start                 # boots the VM; packages install inside the guest at first start
 rachna exec "devenv --version"
 rachna exec "direnv allow /workspace && direnv exec /workspace 'echo ok'"
 ```
@@ -20,6 +20,7 @@ rachna exec "direnv allow /workspace && direnv exec /workspace 'echo ok'"
   the guest's concern, not rachna's: either the inputs are already in the
   image (the real NixOS guest, `RACHNA_GUEST=real`, vendors them via its own
   module system) or the project grants network (`tier = "allowlist"` with
-  the hosts it needs — enforcement needs root on macOS).
+  the hosts it needs — enforced rootlessly via the CONNECT proxy on both
+  macOS and Linux).
 - Not measured: the real NixOS guest (`guest/guest.nix`, published as
   `rachna-real-guest-*` but never booted) consuming `devenv.nix` end to end.

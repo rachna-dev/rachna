@@ -37,3 +37,6 @@ devenv.local.yaml
 /design-docs/
 /AGENTS.md
 /idea.md
+
+# dogfood: the guest builds rachna into its own target dir
+/target-guest

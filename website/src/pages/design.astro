@@ -1,0 +1,84 @@
+---
+import Base from "../layouts/Base.astro";
+const base = import.meta.env.BASE_URL;
+---
+
+<Base title="rachna — design" description="How rachna enforces deny-by-default: the channels, the proxy, and why the host is the only authority.">
+  <section class="wrap docs">
+    <h2><span class="kicker">Design</span>The host enforces; the guest is assumed compromised</h2>
+    <p class="sub">
+      The guest agent is a coordinator, never an authority. Everything that decides
+      "is this allowed" runs on the host, and the guest never even sees the policy
+      file — <code>rachna.nix</code> is excluded from the workspace mount, because a
+      guest that can write its own policy can grant itself permissions.
+    </p>
+
+    <h3>The four channels across the boundary</h3>
+    <table>
+      <tr><th>Channel</th><th>Mechanism</th><th>Enforced by</th></tr>
+      <tr><td>Filesystem</td><td>virtiofs shares; project dir at <code>/workspace</code> rw, <code>filesystem.mounts</code> read-only by default</td><td>the hypervisor only shares what was declared</td></tr>
+      <tr><td>Ports</td><td>host binds <code>127.0.0.1:host</code>, relays over vsock to the guest</td><td>the host listener exists only for granted ports</td></tr>
+      <tr><td>Tools (LSP etc.)</td><td>symlinked shim → supervisor api socket → vsock → guest agent</td><td>only <code>tools.expose</code> entries proxy; the refusal names the grant</td></tr>
+      <tr><td>Network</td><td><code>tier = "none"</code>: no NIC at all. <code>allowlist</code>: no NIC either — a loopback CONNECT bridge in the guest, relayed over vsock to a host-side proxy</td><td>the host proxy answers every <code>CONNECT</code> through the one policy engine</td></tr>
+    </table>
+
+    <h3>Why proxy mode needs no root</h3>
+    <p>
+      The classic data-path filter is a BPF filter on the WAN interface, and
+      <code>/dev/bpf</code> is root-only on macOS. Rather than refuse to start, rachna
+      removes the data path entirely: with no network device in the guest there is
+      nothing to filter or bypass, and the only route out is a CONNECT proxy on the
+      host. The guest's bridge is deliberately dumb — it relays and enforces nothing —
+      because the guest is assumed compromised and the host is the only authority.
+    </p>
+    <p>
+      The host proxy is <a href="https://github.com/paradigmxyz/iron-proxy">iron-proxy</a>,
+      configured by rendering <code>rachna.nix</code> into its YAML (written outside the
+      workspace mount). Only HTTPS <code>CONNECT</code> is proxied — plain HTTP gets a
+      405, because a host allowlist cannot be checked honestly against cleartext — and
+      the resolved IP is checked against denied ranges (loopback, link-local, the cloud
+      metadata address <code>169.254.169.254</code>) <em>before</em> dialling, so DNS
+      rebinding is refused rather than dialled. A missing iron-proxy binary refuses
+      startup; rachna never silently downgrades enforcement.
+    </p>
+
+    <h3>Secrets never enter the guest</h3>
+    <p>
+      <code>secrets = [ "GITHUB_TOKEN" ]</code> gives the guest
+      <code>GITHUB_TOKEN=rachna-placeholder-GITHUB_TOKEN</code>. The real value stays on
+      the host; the planned substitution happens in the host proxy on the way out.
+      (The substitution proxy is not built yet — today the placeholder is all the
+      guest sees.)
+    </p>
+
+    <h3>Every answer is a decision, not a yes/no</h3>
+    <p>
+      A permission answer carries the matched rule, the scope touched, the deny reason,
+      and the narrowest grant that would have allowed it — so a refusal tells you
+      exactly what to write in <code>rachna.nix</code>, and never suggests a wildcard.
+    </p>
+
+    <h3>Lifecycle</h3>
+    <pre><code>{`rachna start     gate prints the grants every time → \`a\` at a terminal
+                 (no TTY → auto-accept, announced) → boot → guest shell
+rachna exec/run  into the SAME running VM over the supervisor socket + vsock
+rachna suspend   memory → disk (1.3s macOS / 44ms Linux, measured), zero vCPU while parked
+rachna resume    back in 0.8s / ~150ms (measured)
+rachna stop      graceful: the guest init unmounts and syncs before the VM dies`}</code></pre>
+
+    <h3>Where state lives</h3>
+    <pre><code>{`~/.rachna/
+├── guests/26.11-3181085-&lt;arch&gt;/    one shared guest image (busybox + agent + nix)
+└── projects/&lt;name&gt;-&lt;hash&gt;/
+    ├── rachna.db               approvals + audit trail (rebuildable cache)
+    ├── disks/                  this project's own disks
+    ├── snapshots/              parked memory images
+    └── run/                    console, sockets, pids — dies with the VM`}</code></pre>
+    <p>
+      Deleting <code>~/.rachna/</code> removes every trace; permissions live only in
+      <code>rachna.nix</code>. The full design docs — architecture, every spike with
+      its measurements, and the threat model — are in
+      <a href="https://github.com/rachna-dev/rachna/tree/main/design-docs">the repo</a>.
+    </p>
+  </section>
+</Base>

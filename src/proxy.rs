@@ -19,12 +19,15 @@
 //! refused with 405: an allowlist of `host:port` entries cannot be checked
 //! honestly against cleartext traffic, and refusing loudly beats the silent
 //! downgrade (`00` §3.7). DNS is resolved host-side, so the guest needs no
-//! resolver.
+//! resolver — and the resolved address is checked against the denied ranges
+//! ([`is_denied_address`]) *before* dialling, so an allowlisted name that
+//! rebinds onto loopback/metadata is refused rather than dialled.
 
 use crate::decide::{self, Policy};
 use crate::decision::{Decision, DenyReason};
 use crate::grant::{Endpoint, Request};
 use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
 /// The vsock port the HOST listens on for proxy connections (guest → host).
 pub const PROXY_VSOCK_PORT: u32 = 41080;
@@ -71,6 +74,51 @@ pub fn parse_connect(line: &[u8]) -> Option<(String, u16)> {
 /// `tier = "allowlist"` (`02` §7's direct-IP bypass).
 fn is_literal_address(host: &str) -> bool {
     host.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Whether `ip` is in a range the host proxy must never dial, whatever name
+/// it resolved from: loopback, unspecified, link-local (cloud metadata
+/// `169.254.169.254` lives here), broadcast/multicast, and the IPv6 metadata
+/// endpoint. RFC1918 is deliberately *not* denied — a granted LAN name
+/// resolving to `192.168.x` is legitimate; literal private dials are already
+/// refused as [`DenyReason::DirectAddressBypass`].
+fn is_denied_address(ip: IpAddr) -> bool {
+    /// AWS IMDS IPv6 endpoint (`fd00:ec2::254`).
+    const IMDS_V6: std::net::Ipv6Addr =
+        std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // fe80::/10 link-local.
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6 == IMDS_V6
+        }
+    }
+}
+
+/// Guards the resolved addresses for `host`: if *any* of them is a denied
+/// range, the name is refused. Checking every address (not just the first)
+/// matters because a rebound name often resolves to a mix, and dialling "the
+/// first" would race the check.
+fn guard_resolved(host: &str, addrs: &[SocketAddr]) -> Option<Decision> {
+    addrs
+        .iter()
+        .find(|a| is_denied_address(a.ip()))
+        .map(|a| Decision::Deny {
+            reason: DenyReason::ResolvedAddressDenied {
+                host: host.to_owned(),
+                address: a.ip().to_string(),
+            },
+        })
 }
 
 /// The policy decision for one proxied connection.
@@ -160,7 +208,42 @@ where
         );
         return decision;
     }
-    match std::net::TcpStream::connect((host.as_str(), port)) {
+    // Resolve host-side and refuse to dial a denied range: an allowlisted
+    // name that rebinds onto loopback/metadata must fail closed, and we dial
+    // the *checked* address so the guard cannot be raced by a second lookup.
+    let resolved: Vec<SocketAddr> = match (host.as_str(), port).to_socket_addrs() {
+        Ok(addrs) => addrs.collect(),
+        Err(_) => {
+            let body = format!("rachna proxy: cannot resolve {host}\r\n");
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            return decision;
+        }
+    };
+    if let Some(deny) = guard_resolved(&host, &resolved) {
+        let address = match &deny {
+            Decision::Deny {
+                reason: DenyReason::ResolvedAddressDenied { address, .. },
+            } => address.clone(),
+            _ => unreachable!("guard_resolved only returns ResolvedAddressDenied"),
+        };
+        let body = format!("rachna: {host} resolves to {address}, a denied address range\r\n");
+        let _ = stream.write_all(
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        return deny;
+    }
+    match std::net::TcpStream::connect(resolved[0]) {
         Ok(upstream) => {
             let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
             relay(stream, upstream);
@@ -180,7 +263,11 @@ where
 }
 
 /// Pumps bytes both ways until either side closes.
-fn relay(mut guest: std::fs::File, mut upstream: std::net::TcpStream) {
+///
+/// `pub(crate)` because the iron-proxy path ([`crate::ironproxy`]) uses it as
+/// the dumb vsock→gateway relay: all policy decisions live in iron-proxy, so
+/// this function must stay decision-free.
+pub(crate) fn relay(mut guest: std::fs::File, mut upstream: std::net::TcpStream) {
     let mut upstream_clone = match upstream.try_clone() {
         Ok(clone) => clone,
         Err(_) => return,
@@ -311,14 +398,80 @@ mod tests {
     }
 
     #[test]
-    fn serve_relays_an_allowed_connect_and_refuses_an_ungranted_one() {
+    fn denied_address_ranges_are_classified() {
+        use std::net::IpAddr;
+        // Loopback, unspecified, link-local (cloud metadata 169.254.169.254
+        // lives here), multicast/broadcast, and the IPv6 metadata endpoint
+        // must never be dialled, whatever name they resolved from.
+        let denied: Vec<IpAddr> = [
+            "127.0.0.1",
+            "127.8.8.8",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "255.255.255.255",
+            "169.254.169.254",
+            "169.254.0.1",
+            "fe80::1",
+            "ff02::1",
+            "fd00:ec2::254",
+        ]
+        .iter()
+        .map(|s| s.parse().expect("ip"))
+        .collect();
+        for ip in denied {
+            assert!(is_denied_address(ip), "{ip} must be a denied address");
+        }
+        // Public and RFC1918 addresses are NOT denied here — a granted LAN
+        // name resolving to 192.168.x is legitimate; literals are handled by
+        // DirectAddressBypass, names by the resolved-range guard.
+        let allowed: Vec<IpAddr> = [
+            "8.8.8.8",
+            "93.184.216.34",
+            "1.1.1.1",
+            "192.168.1.10",
+            "10.0.0.5",
+            "2606:4700::1111",
+        ]
+        .iter()
+        .map(|s| s.parse().expect("ip"))
+        .collect();
+        for ip in allowed {
+            assert!(!is_denied_address(ip), "{ip} must not be denied");
+        }
+    }
+
+    #[test]
+    fn guard_denies_when_any_resolved_address_is_denied() {
+        let public: std::net::SocketAddr = "93.184.216.34:443".parse().expect("addr");
+        let metadata: std::net::SocketAddr = "169.254.169.254:443".parse().expect("addr");
+        // One denied address among several is enough: a rebound name often
+        // resolves to a mix, and dialling "the first" would race the check.
+        let decision = guard_resolved("evil.example", &[public, metadata]);
+        assert!(
+            matches!(
+                decision,
+                Some(Decision::Deny {
+                    reason: DenyReason::ResolvedAddressDenied { .. }
+                })
+            ),
+            "{decision:?}"
+        );
+        assert!(guard_resolved("ok.example", &[public]).is_none());
+        // Empty resolution is not a pass: nothing to dial, nothing to guard.
+        assert!(guard_resolved("empty.example", &[]).is_none());
+    }
+
+    #[test]
+    fn serve_refuses_a_granted_name_that_resolves_into_a_denied_range() {
+        // Adversarial: the guest CONNECTs a name that IS granted, but the
+        // name resolves to loopback — the host proxy must refuse to dial its
+        // own machine. This test must fail to deny.
         use std::os::unix::net::UnixStream;
-        // A fake upstream the proxy will dial.
         let upstream =
             std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind upstream");
         let upstream_port = upstream.local_addr().expect("addr").port();
-        // NOTE: 127.0.0.1 is a literal, which an allowlist refuses — so grant
-        // by name instead and dial the listener's port via "localhost".
         let policy = Policy {
             tier: Tier::Allowlist,
             profile: Profile::Development,
@@ -328,34 +481,59 @@ mod tests {
             resources: crate::resources::Resources::default(),
             capabilities: crate::decide::Capabilities::all(),
         };
-        // Allowed: CONNECT localhost:<upstream_port> through a socketpair.
         let (a, mut b) = UnixStream::pair().expect("pair");
         let server = std::thread::spawn(move || serve(as_file(a), &policy));
         b.write_all(
             format!("CONNECT localhost:{upstream_port} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
         )
         .expect("write");
-        let mut response = Vec::new();
-        // read the 200 line
-        let mut buf = [0u8; 64];
+        let mut response = String::new();
+        let mut buf = [0u8; 512];
         let n = b.read(&mut buf).expect("read");
-        response.extend_from_slice(&buf[..n]);
-        let head = String::from_utf8_lossy(&response);
-        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-        // Now relay a byte through: guest -> upstream
-        let (up_conn, _) = upstream.accept().expect("accept");
-        let mut up_conn = up_conn;
+        response.push_str(&String::from_utf8_lossy(&buf[..n]));
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        let decision = server.join().expect("serve thread");
+        assert!(
+            matches!(
+                decision,
+                Decision::Deny {
+                    reason: DenyReason::ResolvedAddressDenied { .. }
+                }
+            ),
+            "a granted name resolving to loopback must be denied, got {decision:?}"
+        );
+        // The upstream listener must never see a connection.
+        upstream.set_nonblocking(true).expect("nonblocking");
+        assert!(upstream.accept().is_err(), "proxy dialled a denied address");
+    }
+
+    #[test]
+    fn relay_pumps_bytes_both_ways() {
+        use std::os::unix::net::UnixStream;
+        // relay() itself does no DNS, so it is tested directly on loopback.
+        let upstream =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind upstream");
+        let port = upstream.local_addr().expect("addr").port();
+        let dial = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .expect("dial upstream");
+        let (mut server_conn, _) = upstream.accept().expect("accept");
+        let (a, mut b) = UnixStream::pair().expect("pair");
+        let handle = std::thread::spawn(move || relay(as_file(a), dial));
         b.write_all(b"ping").expect("write");
         let mut buf = [0u8; 4];
-        up_conn.read_exact(&mut buf).expect("upstream read");
+        server_conn.read_exact(&mut buf).expect("upstream read");
         assert_eq!(&buf, b"ping");
-        // Close BOTH ends so the relay's copies see EOF and `serve` returns —
-        // otherwise join() blocks forever and the test hangs.
-        drop(up_conn);
+        server_conn.write_all(b"pong").expect("write");
+        b.read_exact(&mut buf).expect("guest read");
+        assert_eq!(&buf, b"pong");
         drop(b);
-        let decision = server.join().expect("serve thread");
-        assert!(decision.is_allowed(), "{decision:?}");
+        drop(server_conn);
+        let _ = handle.join();
+    }
 
+    #[test]
+    fn serve_refuses_an_ungranted_connect_and_a_non_connect() {
+        use std::os::unix::net::UnixStream;
         // Denied: CONNECT to a host with no grant.
         let deny_policy = policy_with("cache.nixos.org", 443);
         let (a, mut b) = UnixStream::pair().expect("pair");

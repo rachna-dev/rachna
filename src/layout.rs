@@ -249,6 +249,18 @@ impl ProjectPaths {
         self.runtime_dir().join("api.sock")
     }
 
+    /// The supervisor's OWN api socket — `exec`/`attach` talk to this, and
+    /// `supervise::serve_api` binds it.
+    ///
+    /// **Must not be the same path as [`Self::api_socket`]**: on Linux CH
+    /// binds `--api-socket` itself, and measured on the minipc, CH winning
+    /// that path meant `rachna exec` connected to the hypervisor and hung
+    /// forever while the supervisor's listener never saw the client.
+    #[must_use]
+    pub fn supervisor_socket(&self) -> PathBuf {
+        self.runtime_dir().join("supervisor.sock")
+    }
+
     /// Written by the supervisor when the guest agent channel (vsock
     /// 42424) is connected; `start` waits for it so an `exec`/attach right
     /// after "started" does not race the connect.
@@ -542,7 +554,12 @@ mod tests {
         // must survive a stop is sitting next to something that must not.
         let p = paths();
         let runtime = p.runtime_dir();
-        for ephemeral in [p.share_socket("workspace"), p.api_socket(), p.console_log()] {
+        for ephemeral in [
+            p.share_socket("workspace"),
+            p.api_socket(),
+            p.supervisor_socket(),
+            p.console_log(),
+        ] {
             assert!(
                 ephemeral.starts_with(&runtime),
                 "{} is not under the runtime dir",
